@@ -1,14 +1,11 @@
-import functools
-from copy import deepcopy
+import copy
 from typing import Dict, Any
 
 import numpy as np
 from gymnasium import logger
 from gymnasium.spaces import Discrete, MultiDiscrete
-from numpy import ndarray, dtype
 from pettingzoo.utils.env import ParallelEnv
 
-import copy
 from mahjong import Game, Action
 
 
@@ -23,33 +20,27 @@ class MahjongParallelEnv(ParallelEnv):
         self.state = {}
         self.possible_agents = ["discard", "chow", "pong", "kong", "win"]
         self.agent_name_mapping = dict(
-            zip(self.possible_agents, list(range(len(self.possible_agents))))
+            zip(self.possible_agents, list(range(len(self.possible_agents))), strict=True)
         )
-        self.render_mode = render_mode
-        self.game = Game()
-        self.state = self.game.state
-
-    @functools.lru_cache(maxsize=None)
-    def observation_space(self, agent):
-        observation_spaces = {
-            "discard": MultiDiscrete([20, 34]),
-            "chow": MultiDiscrete([20, 34]),
-            "pong": MultiDiscrete([20, 34]),
-            "kong": MultiDiscrete([20, 34]),
-            "win": MultiDiscrete([20, 34]),
+        self._observation_spaces = {
+            agent: MultiDiscrete([20, 34]) for agent in self.possible_agents
         }
-        return observation_spaces[agent]
-
-    @functools.lru_cache(maxsize=None)
-    def action_space(self, agent):
-        action_spaces = {
+        self._action_spaces = {
             "discard": Discrete(34),
             "chow": Discrete(2),
             "pong": Discrete(2),
             "kong": Discrete(2),
             "win": Discrete(2),
         }
-        return action_spaces[agent]
+        self.render_mode = render_mode
+        self.game = Game()
+        self.state = self.game.state
+
+    def observation_space(self, agent):
+        return self._observation_spaces[agent]
+
+    def action_space(self, agent):
+        return self._action_spaces[agent]
 
     def render(self):
         if self.render_mode is None:
