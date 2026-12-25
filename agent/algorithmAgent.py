@@ -1,4 +1,4 @@
-from abc import ABC
+from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Sequence
 
 import numpy as np
@@ -9,6 +9,7 @@ from mahjong import Hand, Tile
 
 
 class Agent(ABC):
+    @abstractmethod
     def action(self, agent: str, action_space: Discrete, observation_space: Dict[str, Any],
                info: Dict[str, Hand | Any]) -> Sequence:
         raise NotImplementedError()

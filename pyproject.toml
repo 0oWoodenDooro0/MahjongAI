@@ -11,3 +11,16 @@ dependencies = [
   "pettingzoo~=1.24.3",
   "tensorflow>=2.18.0",
 ]
+
+[dependency-groups]
+dev = [
+  "ruff>=0.15.0",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "B"]
+ignore = ["E501"]

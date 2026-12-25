@@ -96,9 +96,8 @@ class Player:
     def can_add_kong(self) -> Optional[List[Tile]]:
         kong_list = []
         for meld in self.declaration:
-            for tile in set(self.hand):
-                if TripletMeld.is_valid(meld.tiles):
-                    kong_list.append(tile)
+            if isinstance(meld, TripletMeld) and meld.tiles[0] in self.hand:
+                kong_list.append(meld.tiles[0])
         if kong_list:
             return kong_list
         return None

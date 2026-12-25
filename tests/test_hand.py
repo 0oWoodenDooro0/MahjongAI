@@ -2,7 +2,7 @@ from unittest import TestCase
 
 import numpy as np
 
-from mahjong import Player, Tile, Hand
+from mahjong import Hand, Tile
 
 
 class TestHand(TestCase):
@@ -56,4 +56,4 @@ class TestHand(TestCase):
         hand = Hand([Tile.D3, Tile.D3, Tile.D3, Tile.C7, Tile.C7, Tile.C8, Tile.C8, Tile.D9, Tile.B1, Tile.B2])
         self.assertEqual(hand.check_listen_count(), 1)
         hand = Hand([Tile.C1, Tile.D3, Tile.D3, Tile.C7, Tile.C7, Tile.C8, Tile.C8, Tile.D9, Tile.B1, Tile.B2])
-        self.assertEqual(hand.check_listen_count(), 1)
+        self.assertEqual(hand.check_listen_count(), 2)

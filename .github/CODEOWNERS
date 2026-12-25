@@ -1,0 +1,8 @@
+# Protect files that define passing criteria, CI gates, and review standards.
+/.github/ @0oWoodenDooro0
+/.githooks/ @0oWoodenDooro0
+/scripts/check.sh @0oWoodenDooro0
+/tests/ @0oWoodenDooro0
+/CODING_STANDARDS.md @0oWoodenDooro0
+/pyproject.toml @0oWoodenDooro0
+/uv.lock @0oWoodenDooro0

@@ -5,7 +5,7 @@ import numpy as np
 from keras import Model, layers, optimizers, saving, losses, callbacks, metrics
 from tensorflow.data import Dataset
 
-from algorithmAgent import Agent, AlgorithmAgent, ModelAgent
+from algorithmAgent import Agent, ModelAgent
 from env import mahjong_v0
 
 SEED = 42
@@ -77,10 +77,10 @@ def run_in_agent(_agent: Agent, render_mode=None) -> Dict[str, Any]:
     return state
 
 
-def average(l):
-    if len(l) == 0:
+def average(values):
+    if len(values) == 0:
         return 0
-    return sum(l) / len(l)
+    return sum(values) / len(values)
 
 
 def load_np_data(path: str, shape: SupportsIndex | Sequence[SupportsIndex]):
@@ -96,7 +96,7 @@ def make_train_data(agent: Agent, data_path: str, labels_path: str, times=1):
     none_win_steps = []
     discard_data = np.empty((0, 20, 34))
     discard_labels = np.empty((0, 34))
-    for i in range(times):
+    for _ in range(times):
         state = run_in_agent(agent)
         discard_data = np.append(discard_data, state["discard_input"], axis=0)
         discard_labels = np.append(discard_labels, state["discard_output"], axis=0)
@@ -118,7 +118,7 @@ def run_agent_in_times(agent: Agent, times=1000):
     win_times = 0
     win_steps = []
     none_win_steps = []
-    for i in range(times):
+    for _ in range(times):
         state = run_in_agent(agent)
         if state["win"]:
             win_times += 1

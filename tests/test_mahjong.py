@@ -17,7 +17,7 @@ class Test(TestCase):
         par_env.max_cycles = num_cycles
 
         if not hasattr(par_env, "possible_agents"):
-            warnings.warn(missing_attr_warning.format(name="possible_agents"))
+            warnings.warn(missing_attr_warning.format(name="possible_agents"), stacklevel=2)
 
         assert not isinstance(par_env.unwrapped, aec_to_parallel_wrapper)
         assert not isinstance(par_env.unwrapped, parallel_to_aec_wrapper)
@@ -61,7 +61,7 @@ class Test(TestCase):
                     ), "possible_agents defined but does not contain all agents"
 
                 elif not par_env.agents:
-                    warnings.warn("No agents present")
+                    warnings.warn("No agents present", stacklevel=2)
 
                 for agent in par_env.agents:
                     assert par_env.observation_space(agent) is par_env.observation_space(

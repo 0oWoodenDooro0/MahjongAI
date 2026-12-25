@@ -1,22 +1,20 @@
 # Coding Standards
 
-Review standards for this repository (Python 3.10+, `uv`, Mahjong rules engine + PettingZoo/Gymnasium RL environment & agents). Read during `$code-review` (base-locked against the target branch) and localized self-checks in `default-coding-loop.md`—not loaded during normal implementation.
-
-Keep this file concise and judgement-focused. If a rule can be enforced mechanically by a linter, typechecker, pre-commit hook, or CI check, put it there instead of here.
+Review standards for `$code-review` (base-locked against the target branch) and localized self-checks. Keep mechanical checks in `ruff`, `scripts/check.sh`, and CI rather than here.
 
 ## Hard Violations (Blocking)
 
-- **Security & access boundaries**: leaked secrets/credentials, unsafe deserialization (`pickle` / untrusted model loading on external input), or unvalidated trust-boundary input.
-- **Game & environment state corruption**: silent state corruption in `mahjong/` or `env/` (e.g. broken tile conservation, illegal action-mask / observation-space mismatches, unguarded mutable aliasing across players/turns, or swallowed errors on game-loop and training paths).
-- **Gate & test integrity**: unauthorized test skips (`@unittest.skip`, `skipTest`, `@pytest.mark.skip`), weakened assertions on existing tests, newly added linter/type suppressions (`# noqa`, `# type: ignore`) without justification, or unrequested weakening of CI/hook/linter configs.
-- _(Add repo-specific non-mechanical invariants here only as real bugs or `$retro` findings warrant them.)_
+- **Security & access boundaries**: leaked secrets/credentials, unsafe deserialization (`pickle` or untrusted model loading on external input), or unvalidated trust-boundary input.
+- **Game & environment state corruption**: silent state corruption in `mahjong/` or `env/` (broken 136-tile conservation, illegal `action_mask` or observation-space mismatches, unguarded mutable aliasing across players/turns, or swallowed errors on game-loop and training paths).
+- **Gate & test integrity**: unauthorized test skips (`@unittest.skip`, `skipTest`, `@pytest.mark.skip`), weakened assertions on existing tests, unjustified linter/type suppressions (`# noqa`, `# type: ignore`), or unrequested weakening of CI/hook/linter configs.
 
 ## Judgement Calls (Non-Blocking)
 
 - Cap low-severity Judgement Calls / nits at **5 per review**; bound remediation rounds at **2**.
-- Back every behavioral claim with `file:line` evidence and flag systemic patterns once rather than repeating per line.
-- Skip lockfiles (`uv.lock`), generated artifacts, formatting, and anything automated linters, typecheckers, or CI already enforce.
+- Back every behavioral claim with `file:line` evidence and flag systemic patterns once.
+- Skip lockfiles (`uv.lock`), generated artifacts, formatting, and anything `scripts/check.sh` (`ruff` + tests) or CI already enforces.
 
 ## Regression Hotspots
 
-_(Add coupling notes uncovered by bugs or `$retro`, e.g. "When `mahjong/` action encoding changes, verify `env/mahjong/mahjong.py` action masks and `agent/` policy mappings".)_
+- When `mahjong/` meld/tile contracts (`Tile`, `Meld.tiles`, `Declaration.add_kong`, `Player.can_add_kong`) change, verify 136-tile conservation in `tests/test_invariants.py` and meld/player tests.
+- When `mahjong/game.py` step/turn transitions or `Action` encoding change, verify `env/mahjong/mahjong.py` observation shapes, `action_mask` semantics (`None` for binary actions, 34-element hand mask for `discard`), and `agent/` policy mappings.

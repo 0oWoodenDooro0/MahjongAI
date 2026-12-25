@@ -15,9 +15,11 @@ class Declaration:
         self.melds.append(meld)
 
     def add_kong(self, tile: Tile):
-        for index in range(len(self.melds)):
-            if TripletMeld.is_valid(self.melds[index].tiles):
+        for index, meld in enumerate(self.melds):
+            if isinstance(meld, TripletMeld) and meld.tiles[0] == tile:
                 self.melds[index] = QuadrupletMeld((tile, tile, tile, tile))
+                return
+        raise ValueError(f"No matching triplet meld for add_kong({tile})")
 
     def observation(self):
         tiles = []

@@ -5,3 +5,6 @@ htmlcov
 .vscode
 .venv
 /data/
+.env
+.env.*
+!.env.example

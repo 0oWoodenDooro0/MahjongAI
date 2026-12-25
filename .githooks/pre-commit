@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -n "$staged" ]; then
+  bad_files="$(printf '%s\n' "$staged" | grep -E '(^|/)\.env(\.[^/]+)?$|\.(pem|key|p12|pfx)$|(^|/)id_(rsa|ed25519|ecdsa)$' | grep -vE '(^|/)\.env\.example$' || true)"
+  if [ -n "$bad_files" ]; then
+    echo "[pre-commit] BLOCKED: Refusing to commit potential secret file(s):" >&2
+    printf '  %s\n' "$bad_files" >&2
+    exit 1
+  fi
+fi
+
+exec "$ROOT/scripts/check.sh"
