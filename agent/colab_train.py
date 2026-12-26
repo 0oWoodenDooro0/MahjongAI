@@ -82,19 +82,15 @@ if any(importlib.util.find_spec(pkg) is None for pkg in ("tensorflow", "keras"))
 run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(repo_dir)])
 
 # Check environment in a subprocess so the parent kernel never initializes CUDA memory.
-run(
+check_code = "; ".join(
     [
-        sys.executable,
-        "-c",
-        (
-            "import agent, env, keras, mahjong, tensorflow as tf; "
-            "print(f'[colab-vm] MahjongAI ready (obs={env.mahjong_v0.OBSERVATION_SHAPE})'); "
-            "print(f'[colab-vm] TensorFlow={tf.__version__}, Keras={keras.__version__}, "
-            "GPUs={tf.config.list_physical_devices(\"GPU\")}')"
-        ),
-    ],
-    cwd=repo_dir,
+        "import agent, env.mahjong_v0, keras, mahjong, tensorflow as tf",
+        "print(f'[colab-vm] MahjongAI ready (obs={env.mahjong_v0.OBSERVATION_SHAPE})')",
+        "gpus = tf.config.list_physical_devices('GPU')",
+        "print(f'[colab-vm] TensorFlow={tf.__version__}, Keras={keras.__version__}, GPUs={gpus}')",
+    ]
 )
+run([sys.executable, "-c", check_code], cwd=repo_dir)
 """
 
 _REMOTE_TRAIN_SCRIPT = """\
