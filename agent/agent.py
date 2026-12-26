@@ -1,24 +1,27 @@
+import argparse
 import os
-from typing import Any, Dict, SupportsIndex, Sequence
+from pathlib import Path
+from typing import Any, Dict, Sequence, SupportsIndex
 
 import numpy as np
 
-try:
-    from .algorithmAgent import Agent, ModelAgent, _require_ml
-except ImportError:
-    from algorithmAgent import Agent, ModelAgent, _require_ml
+from .algorithmAgent import Agent, AlgorithmAgent, ModelAgent, RandomAgent, _require_ml
 from env import mahjong_v0
 from mahjong import Action
 
-SEED = 42
-GAMMA = 0.99
-EPSILON = 1.0
-EPSILON_MIN = 0.1
-EPSILON_MAX = 1.0
-EPSILONl_INTERVAL = EPSILON_MAX - EPSILON_MIN
-BATCH_SIZE = 32
-MAX_STEPS_PER_EPISODE = 1000
-MAX_EPISODES = 1000
+DEFAULT_DATA_DIR = Path("data")
+DEFAULT_DATA_PATH = DEFAULT_DATA_DIR / "discard_data.npy"
+DEFAULT_LABELS_PATH = DEFAULT_DATA_DIR / "discard_labels.npy"
+DEFAULT_MODEL_PATH = DEFAULT_DATA_DIR / "discard_model.keras"
+DEFAULT_LOG_DIR = DEFAULT_DATA_DIR / "logs"
+DEFAULT_BATCH_SIZE = 32
+DEFAULT_SPLIT_SEED = 42
+
+
+def _ensure_parent_dir(path: str | os.PathLike[str]) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def create_discard_model():
@@ -31,29 +34,27 @@ def create_discard_model():
     state = conv2d_1
     for _ in range(50):
         conv2d_2 = layers.Conv2D(256, (3, 1), strides=1, padding="same")(state)
-        bactch_normalize_1 = layers.BatchNormalization()(conv2d_2)
-        activation = layers.ReLU()(bactch_normalize_1)
+        batch_norm_1 = layers.BatchNormalization()(conv2d_2)
+        activation = layers.ReLU()(batch_norm_1)
         conv2d_3 = layers.Conv2D(256, (3, 1), padding="same")(activation)
-        bactch_normalize_2 = layers.BatchNormalization()(conv2d_3)
-        state = layers.add([state, bactch_normalize_2])
+        batch_norm_2 = layers.BatchNormalization()(conv2d_3)
+        state = layers.add([state, batch_norm_2])
         state = layers.ReLU()(state)
     conv2d_4 = layers.Conv2D(1, (1, 1))(state)
     flatten = layers.Flatten()(conv2d_4)
-    dense = layers.Dense(34)(flatten)
-    dropout = layers.Dropout(0.2)(dense)
-    outputs = layers.Softmax()(dropout)
+    dropout = layers.Dropout(0.2)(flatten)
+    dense = layers.Dense(mahjong_v0.NUM_TILE_ACTIONS)(dropout)
+    outputs = layers.Softmax()(dense)
     model = Model(inputs=inputs, outputs=outputs)
     return model
 
 
-def load_model(path: str):
+def load_model(path: str | os.PathLike[str] = DEFAULT_MODEL_PATH):
     keras, _dataset = _require_ml()
-    if os.path.exists(path):
-        model = keras.saving.load_model(path)
-        return model
-    else:
-        model = create_discard_model()
-        return model
+    target = Path(path)
+    if target.exists():
+        return keras.saving.load_model(str(target))
+    return create_discard_model()
 
 
 def run_in_agent(_agent: Agent, render_mode=None, seed=None) -> Dict[str, Any]:
@@ -90,30 +91,54 @@ def average(values):
     return sum(values) / len(values)
 
 
-def load_np_data(path: str, shape: SupportsIndex | Sequence[SupportsIndex]):
-    if os.path.exists(path=path):
-        return np.load(file=path)
-    else:
-        return np.empty(shape=shape)
+def load_np_data(path: str | os.PathLike[str], shape: SupportsIndex | Sequence[SupportsIndex]):
+    target = Path(path)
+    if target.exists():
+        return np.load(file=target)
+    return np.empty(shape=shape)
 
 
-def make_train_data(agent: Agent, data_path: str, labels_path: str, times=1):
+def make_train_data(
+    agent: Agent,
+    data_path: str | os.PathLike[str] = DEFAULT_DATA_PATH,
+    labels_path: str | os.PathLike[str] = DEFAULT_LABELS_PATH,
+    times: int = 1,
+    seed: int | None = None,
+):
     win_times = 0
     win_steps = []
     none_win_steps = []
-    discard_data = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE))
-    discard_labels = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS))
-    for _ in range(times):
-        state = run_in_agent(agent)
-        discard_data = np.append(discard_data, state["discard_input"], axis=0)
-        discard_labels = np.append(discard_labels, state["discard_output"], axis=0)
+    discard_inputs: list[np.ndarray] = []
+    discard_outputs: list[np.ndarray] = []
+    for episode_idx in range(times):
+        episode_seed = None if seed is None else seed + episode_idx
+        state = run_in_agent(agent, seed=episode_seed)
+        episode_inputs = state["discard_input"]
+        episode_outputs = state["discard_output"]
+        if len(episode_inputs) != len(episode_outputs):
+            raise ValueError(
+                f"Episode discard inputs ({len(episode_inputs)}) and outputs ({len(episode_outputs)}) must have equal length"
+            )
+        if len(episode_inputs) > 0:
+            discard_inputs.extend(episode_inputs)
+            discard_outputs.extend(episode_outputs)
         if state["win"]:
             win_times += 1
             win_steps.append(state["move_count"])
         else:
             none_win_steps.append(state["move_count"])
-    np.save(data_path, discard_data)
-    np.save(labels_path, discard_labels)
+
+    if discard_inputs:
+        discard_data = np.asarray(discard_inputs)
+        discard_labels = np.asarray(discard_outputs)
+    else:
+        discard_data = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+        discard_labels = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+
+    data_target = _ensure_parent_dir(data_path)
+    labels_target = _ensure_parent_dir(labels_path)
+    np.save(data_target, discard_data)
+    np.save(labels_target, discard_labels)
 
     print(f"{win_times=}")
     print(f"{average(win_steps)=}")
@@ -121,12 +146,13 @@ def make_train_data(agent: Agent, data_path: str, labels_path: str, times=1):
     print(f"{len(discard_data)=}")
 
 
-def run_agent_in_times(agent: Agent, times=1000):
+def run_agent_in_times(agent: Agent, times: int = 1000, seed: int | None = None):
     win_times = 0
     win_steps = []
     none_win_steps = []
-    for _ in range(times):
-        state = run_in_agent(agent)
+    for episode_idx in range(times):
+        episode_seed = None if seed is None else seed + episode_idx
+        state = run_in_agent(agent, seed=episode_seed)
         if state["win"]:
             win_times += 1
             win_steps.append(state["move_count"])
@@ -137,51 +163,123 @@ def run_agent_in_times(agent: Agent, times=1000):
     print(f"{average(none_win_steps)=}")
 
 
-def train(data_path, labels_path, lr=0.001, epochs=1, batch_size=None):
+def train(
+    data_path: str | os.PathLike[str] = DEFAULT_DATA_PATH,
+    labels_path: str | os.PathLike[str] = DEFAULT_LABELS_PATH,
+    lr: float = 0.001,
+    epochs: int = 1,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    model_path: str | os.PathLike[str] = DEFAULT_MODEL_PATH,
+    log_dir: str | os.PathLike[str] = DEFAULT_LOG_DIR,
+    seed: int | None = DEFAULT_SPLIT_SEED,
+    test_rate: float = 0.2,
+    validation_rate: float = 0.1,
+):
     keras, _dataset = _require_ml()
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     callbacks = keras.callbacks
     optimizers = keras.optimizers
     losses = keras.losses
     metrics = keras.metrics
     discard_input_data = load_np_data(data_path, (0, *mahjong_v0.OBSERVATION_SHAPE))
     discard_output_data = load_np_data(labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS))
+    if len(discard_input_data) == 0 or len(discard_output_data) == 0:
+        raise ValueError(
+            f"Training dataset is empty (data_path={data_path}, labels_path={labels_path})"
+        )
 
-    train_discard_dataset, validation_discard_dataset, test_discard_dataset = split_data(discard_input_data,
-                                                                                         discard_output_data)
+    train_discard_dataset, validation_discard_dataset, test_discard_dataset = split_data(
+        discard_input_data,
+        discard_output_data,
+        test_rate=test_rate,
+        validation_rate=validation_rate,
+        seed=seed,
+    )
 
-    train_discard_dataset = train_discard_dataset.shuffle(buffer_size=1024).batch(batch_size)
-    validation_discard_dataset = validation_discard_dataset.shuffle(buffer_size=1024).batch(batch_size)
-    test_discard_dataset = test_discard_dataset.shuffle(buffer_size=1024).batch(batch_size)
+    train_discard_dataset = train_discard_dataset.shuffle(buffer_size=1024, seed=seed).batch(batch_size)
+    validation_discard_dataset = validation_discard_dataset.batch(batch_size)
+    test_discard_dataset = test_discard_dataset.batch(batch_size)
 
-    tensorboard_callback = callbacks.TensorBoard(log_dir="../data/logs")
+    log_dir_path = Path(log_dir)
+    log_dir_path.mkdir(parents=True, exist_ok=True)
+    tensorboard_callback = callbacks.TensorBoard(log_dir=str(log_dir_path))
 
-    discard_model = load_model("../data/discard_model.keras")
-    # learning_rate_schedule = optimizers.schedules.CosineDecay(initial_learning_rate=lr, decay_steps=1000,
-    #                                                           warmup_steps=1000, warmup_target=lr)
+    model_target = Path(model_path)
+    discard_model = load_model(model_target)
     optimizer = optimizers.Adam(learning_rate=lr)
-    discard_model.compile(optimizer=optimizer, loss=losses.CategoricalCrossentropy(),
-                          metrics=[metrics.CategoricalAccuracy()])
-    early_stopping = callbacks.EarlyStopping(monitor="val_categorical_accuracy", mode="max", patience=10, restore_best_weights=True)
-    reduce_lr = callbacks.ReduceLROnPlateau(monitor="val_categorical_accuracy", mode="max", factor=0.1, patience=5, min_lr=1e-6)
-    discard_model.fit(train_discard_dataset, epochs=epochs, validation_data=validation_discard_dataset,
-                      callbacks=[tensorboard_callback, early_stopping, reduce_lr])
-    discard_model.save("../data/discard_model.keras")
+    discard_model.compile(
+        optimizer=optimizer,
+        loss=losses.CategoricalCrossentropy(),
+        metrics=[metrics.CategoricalAccuracy()],
+    )
+    early_stopping = callbacks.EarlyStopping(
+        monitor="val_categorical_accuracy",
+        mode="max",
+        patience=10,
+        restore_best_weights=True,
+    )
+    reduce_lr = callbacks.ReduceLROnPlateau(
+        monitor="val_categorical_accuracy",
+        mode="max",
+        factor=0.1,
+        patience=5,
+        min_lr=1e-6,
+    )
+    discard_model.fit(
+        train_discard_dataset,
+        epochs=epochs,
+        validation_data=validation_discard_dataset,
+        callbacks=[tensorboard_callback, early_stopping, reduce_lr],
+    )
+    _ensure_parent_dir(model_target)
+    discard_model.save(str(model_target))
     loss, accuracy = discard_model.evaluate(test_discard_dataset)
     print(f"{loss=}")
     print(f"{accuracy=}")
 
 
-def split_data(data: np.ndarray, labels: np.ndarray, test_rate=0.2, validation_rate=0.1):
+def split_data(
+    data: np.ndarray,
+    labels: np.ndarray,
+    test_rate: float = 0.2,
+    validation_rate: float = 0.1,
+    seed: int | None = DEFAULT_SPLIT_SEED,
+):
     _keras, Dataset = _require_ml()
-    dataset_size = len(labels)
-    dataset = Dataset.from_tensor_slices((data, labels))
+    data_arr = np.asarray(data)
+    labels_arr = np.asarray(labels)
+    if len(data_arr) != len(labels_arr):
+        raise ValueError(
+            f"data and labels must have the same length, got {len(data_arr)} and {len(labels_arr)}"
+        )
+    if (
+        not np.isfinite(test_rate)
+        or not np.isfinite(validation_rate)
+        or test_rate < 0
+        or validation_rate < 0
+        or test_rate + validation_rate > 1
+    ):
+        raise ValueError(
+            f"test_rate and validation_rate must be non-negative and sum to <= 1, "
+            f"got test_rate={test_rate}, validation_rate={validation_rate}"
+        )
+
+    dataset_size = len(labels_arr)
+    rng = np.random.default_rng(seed)
+    permutation = rng.permutation(dataset_size)
+
     test_size = int(dataset_size * test_rate)
     validation_size = int(dataset_size * validation_rate)
     train_size = dataset_size - test_size - validation_size
 
-    train_dataset = dataset.take(train_size)
-    validation_dataset = dataset.skip(train_size).take(validation_size)
-    test_dataset = dataset.skip(train_size + validation_size).take(test_size)
+    train_idx = permutation[:train_size]
+    validation_idx = permutation[train_size : train_size + validation_size]
+    test_idx = permutation[train_size + validation_size :]
+
+    train_dataset = Dataset.from_tensor_slices((data_arr[train_idx], labels_arr[train_idx]))
+    validation_dataset = Dataset.from_tensor_slices((data_arr[validation_idx], labels_arr[validation_idx]))
+    test_dataset = Dataset.from_tensor_slices((data_arr[test_idx], labels_arr[test_idx]))
 
     return train_dataset, validation_dataset, test_dataset
 
@@ -190,16 +288,87 @@ def get_train_data_info(discard_output_data):
     ones_indices = np.argmax(discard_output_data, axis=1)
     unique_indices, counts = np.unique(ones_indices, return_counts=True)
 
-    all_counts = np.zeros(34, dtype=int)
+    all_counts = np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=int)
     all_counts[unique_indices] = counts
     print(all_counts)
     print(len(discard_output_data))
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="MahjongAI discard data generation, training, and evaluation CLI.")
+    subparsers = parser.add_subparsers(dest="command")
+
+    gen_parser = subparsers.add_parser("generate", help="Generate discard training data from an agent.")
+    gen_parser.add_argument("--agent", choices=("algorithm", "random"), default="algorithm")
+    gen_parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH)
+    gen_parser.add_argument("--labels-path", type=Path, default=DEFAULT_LABELS_PATH)
+    gen_parser.add_argument("--times", type=int, default=1)
+    gen_parser.add_argument("--seed", type=int, default=None)
+
+    train_parser = subparsers.add_parser("train", help="Train the discard model (requires [ml] extra).")
+    train_parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH)
+    train_parser.add_argument("--labels-path", type=Path, default=DEFAULT_LABELS_PATH)
+    train_parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
+    train_parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
+    train_parser.add_argument("--lr", type=float, default=0.001)
+    train_parser.add_argument("--epochs", type=int, default=1)
+    train_parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    train_parser.add_argument("--seed", type=int, default=DEFAULT_SPLIT_SEED)
+
+    eval_parser = subparsers.add_parser("eval", help="Evaluate an agent over multiple episodes.")
+    eval_parser.add_argument("--agent", choices=("algorithm", "random", "model"), default="algorithm")
+    eval_parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
+    eval_parser.add_argument("--times", type=int, default=10)
+    eval_parser.add_argument("--seed", type=int, default=None)
+
+    info_parser = subparsers.add_parser("info", help="Print label distribution summary for a dataset.")
+    info_parser.add_argument("--labels-path", type=Path, default=DEFAULT_LABELS_PATH)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    if args.command == "generate":
+        policy: Agent = AlgorithmAgent() if args.agent == "algorithm" else RandomAgent()
+        make_train_data(
+            policy,
+            data_path=args.data_path,
+            labels_path=args.labels_path,
+            times=args.times,
+            seed=args.seed,
+        )
+        return 0
+    if args.command == "train":
+        train(
+            data_path=args.data_path,
+            labels_path=args.labels_path,
+            lr=args.lr,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            model_path=args.model_path,
+            log_dir=args.log_dir,
+            seed=args.seed,
+        )
+        return 0
+    if args.command == "eval":
+        if args.agent == "algorithm":
+            policy = AlgorithmAgent()
+        elif args.agent == "random":
+            policy = RandomAgent()
+        else:
+            policy = ModelAgent(discard_path=str(args.model_path))
+        run_agent_in_times(policy, times=args.times, seed=args.seed)
+        return 0
+    if args.command == "info":
+        get_train_data_info(load_np_data(args.labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS)))
+        return 0
+    return 0
+
+
 if __name__ == "__main__":
-    # make_train_data(AlgorithmAgent(), data_path="../data/discard_data1.npy", labels_path="../data/discard_labels1.npy",
-    #                 times=2000)
-    # train(data_path="../data/discard_data1.npy", labels_path="../data/discard_labels1.npy", lr=0.01, epochs=64,
-    #       batch_size=32)
-    run_agent_in_times(ModelAgent(discard_path="../data/discard_model.keras"), times=100)
-    # get_train_data_info(load_np_data("../data/discard_output.npy", (0, 34)))
+    raise SystemExit(main())

@@ -1,0 +1,466 @@
+"""Regression tests for agent/agent.py imports, paths, and training pipeline (issue #55)."""
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+from agent import (
+    RandomAgent,
+    agent as agent_module,
+    create_discard_model,
+    load_model,
+    make_train_data,
+    split_data,
+    train,
+)
+from env import mahjong_v0
+
+
+class _FakeDataset:
+    def __init__(self, data, labels, *, was_shuffled: bool = False, batch_sizes: list[int] | None = None):
+        self.data = np.asarray(data)
+        self.labels = np.asarray(labels)
+        self.was_shuffled = was_shuffled
+        self.batch_sizes = list(batch_sizes or [])
+
+    @classmethod
+    def from_tensor_slices(cls, pair):
+        data, labels = pair
+        return cls(data, labels)
+
+    def take(self, count: int):
+        return _FakeDataset(
+            self.data[:count],
+            self.labels[:count],
+            was_shuffled=self.was_shuffled,
+            batch_sizes=self.batch_sizes,
+        )
+
+    def skip(self, count: int):
+        return _FakeDataset(
+            self.data[count:],
+            self.labels[count:],
+            was_shuffled=self.was_shuffled,
+            batch_sizes=self.batch_sizes,
+        )
+
+    def shuffle(self, buffer_size: int, seed=None, reshuffle_each_iteration=None):
+        if buffer_size <= 0:
+            raise ValueError("buffer_size must be > 0")
+        return _FakeDataset(
+            self.data,
+            self.labels,
+            was_shuffled=True,
+            batch_sizes=self.batch_sizes,
+        )
+
+    def batch(self, batch_size: int):
+        if batch_size is None:
+            raise TypeError("batch_size must not be None")
+        return _FakeDataset(
+            self.data,
+            self.labels,
+            was_shuffled=self.was_shuffled,
+            batch_sizes=[*self.batch_sizes, batch_size],
+        )
+
+
+class _TensorNode:
+    def __init__(self, op: str, args: tuple, kwargs: dict, parents: list["_TensorNode"]):
+        self.op = op
+        self.args = args
+        self.kwargs = kwargs
+        self.parents = parents
+
+
+class _FakeModel:
+    def __init__(self, inputs=None, outputs=None):
+        self.inputs = inputs
+        self.outputs = outputs
+        self.compiled = None
+        self.fit_calls: list[dict] = []
+        self.saved_paths: list[str] = []
+        self.evaluated_datasets: list[_FakeDataset] = []
+
+    def compile(self, **kwargs):
+        self.compiled = kwargs
+
+    def fit(self, train_ds, epochs=1, validation_data=None, callbacks=None):
+        self.fit_calls.append(
+            {
+                "train_ds": train_ds,
+                "epochs": epochs,
+                "validation_data": validation_data,
+                "callbacks": list(callbacks or []),
+            }
+        )
+
+    def save(self, path):
+        Path(path).write_text("fake-model", encoding="utf-8")
+        self.saved_paths.append(str(path))
+
+    def evaluate(self, test_ds):
+        self.evaluated_datasets.append(test_ds)
+        return (0.25, 0.75)
+
+
+def _make_fake_keras():
+    loaded_paths: list[str] = []
+    tensorboard_log_dirs: list[str] = []
+    created_models: list[_FakeModel] = []
+
+    def _layer_factory(op_name: str):
+        def _build(*args, **kwargs):
+            def _call(prev):
+                parents = list(prev) if isinstance(prev, (list, tuple)) else [prev]
+                return _TensorNode(op_name, args, kwargs, parents)
+
+            return _call
+
+        return _build
+
+    class _Layers:
+        @staticmethod
+        def Input(*args, **kwargs):
+            return _TensorNode("Input", args, kwargs, [])
+
+        Reshape = staticmethod(_layer_factory("Reshape"))
+        Conv2D = staticmethod(_layer_factory("Conv2D"))
+        BatchNormalization = staticmethod(_layer_factory("BatchNormalization"))
+        ReLU = staticmethod(_layer_factory("ReLU"))
+        Flatten = staticmethod(_layer_factory("Flatten"))
+        Dense = staticmethod(_layer_factory("Dense"))
+        Dropout = staticmethod(_layer_factory("Dropout"))
+        Softmax = staticmethod(_layer_factory("Softmax"))
+
+        @staticmethod
+        def add(tensors):
+            return _TensorNode("add", (), {}, list(tensors))
+
+    class _Saving:
+        @staticmethod
+        def load_model(path):
+            loaded_paths.append(str(path))
+            model = _FakeModel()
+            created_models.append(model)
+            return model
+
+    class _Callbacks:
+        @staticmethod
+        def TensorBoard(log_dir):
+            tensorboard_log_dirs.append(str(log_dir))
+            return ("TensorBoard", str(log_dir))
+
+        @staticmethod
+        def EarlyStopping(**kwargs):
+            return ("EarlyStopping", kwargs)
+
+        @staticmethod
+        def ReduceLROnPlateau(**kwargs):
+            return ("ReduceLROnPlateau", kwargs)
+
+    class _Optimizers:
+        @staticmethod
+        def Adam(**kwargs):
+            return ("Adam", kwargs)
+
+    class _Losses:
+        @staticmethod
+        def CategoricalCrossentropy():
+            return "CategoricalCrossentropy"
+
+    class _Metrics:
+        @staticmethod
+        def CategoricalAccuracy():
+            return "CategoricalAccuracy"
+
+    def _model_ctor(inputs, outputs):
+        model = _FakeModel(inputs=inputs, outputs=outputs)
+        created_models.append(model)
+        return model
+
+    fake_keras = type(
+        "_FakeKeras",
+        (),
+        {
+            "layers": _Layers,
+            "Model": staticmethod(_model_ctor),
+            "saving": _Saving,
+            "callbacks": _Callbacks,
+            "optimizers": _Optimizers,
+            "losses": _Losses,
+            "metrics": _Metrics,
+        },
+    )()
+    return fake_keras, {
+        "loaded_paths": loaded_paths,
+        "tensorboard_log_dirs": tensorboard_log_dirs,
+        "created_models": created_models,
+    }
+
+
+class ModuleImportAndCliTest(unittest.TestCase):
+    def test_module_runs_cleanly_from_repo_root_without_ml(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        for args in ([], ["--help"]):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, "-m", "agent.agent", *args],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_cli_generate_subcommand_creates_nested_dataset_without_ml(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "nested" / "data" / "discard_data.npy"
+            labels_path = Path(tmp_dir) / "nested" / "labels" / "discard_labels.npy"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "agent.agent",
+                    "generate",
+                    "--agent",
+                    "random",
+                    "--times",
+                    "1",
+                    "--seed",
+                    "0",
+                    "--data-path",
+                    str(data_path),
+                    "--labels-path",
+                    str(labels_path),
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertTrue(data_path.exists())
+            self.assertTrue(labels_path.exists())
+            data = np.load(data_path)
+            labels = np.load(labels_path)
+            self.assertEqual(data.ndim, 3)
+            self.assertEqual(data.shape[1:], mahjong_v0.OBSERVATION_SHAPE)
+            self.assertEqual(labels.shape, (len(data), mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertGreater(len(data), 0)
+
+    def test_unused_rl_constants_removed(self):
+        for name in (
+            "SEED",
+            "GAMMA",
+            "EPSILON",
+            "EPSILON_MIN",
+            "EPSILON_MAX",
+            "EPSILONl_INTERVAL",
+            "BATCH_SIZE",
+            "MAX_STEPS_PER_EPISODE",
+            "MAX_EPISODES",
+        ):
+            self.assertFalse(hasattr(agent_module, name), f"Unused constant {name} should be removed")
+
+
+class MakeTrainDataTest(unittest.TestCase):
+    def test_handles_zero_discard_episode_and_creates_parent_directories(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "deep" / "dir" / "discard_data.npy"
+            labels_path = Path(tmp_dir) / "other" / "dir" / "discard_labels.npy"
+            empty_state = {
+                "win": True,
+                "move_count": 0,
+                "discard_input": [],
+                "discard_output": [],
+            }
+            with mock.patch.object(agent_module, "run_in_agent", return_value=empty_state):
+                make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=1)
+
+            data = np.load(data_path)
+            labels = np.load(labels_path)
+            self.assertEqual(data.shape, (0, *mahjong_v0.OBSERVATION_SHAPE))
+            self.assertEqual(labels.shape, (0, mahjong_v0.NUM_TILE_ACTIONS))
+
+    def test_accumulates_mixed_empty_and_non_empty_episodes(self):
+        obs_a = np.full(mahjong_v0.OBSERVATION_SHAPE, 1, dtype=np.int8)
+        obs_b = np.full(mahjong_v0.OBSERVATION_SHAPE, 2, dtype=np.int8)
+        lbl_a = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[3]
+        lbl_b = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[7]
+        episodes = [
+            {"win": True, "move_count": 0, "discard_input": [], "discard_output": []},
+            {"win": False, "move_count": 2, "discard_input": [obs_a, obs_b], "discard_output": [lbl_a, lbl_b]},
+            {"win": True, "move_count": 0, "discard_input": [], "discard_output": []},
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "out" / "data.npy"
+            labels_path = Path(tmp_dir) / "out" / "labels.npy"
+            with mock.patch.object(agent_module, "run_in_agent", side_effect=episodes):
+                make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=3)
+
+            data = np.load(data_path)
+            labels = np.load(labels_path)
+            self.assertEqual(data.shape, (2, *mahjong_v0.OBSERVATION_SHAPE))
+            self.assertEqual(labels.shape, (2, mahjong_v0.NUM_TILE_ACTIONS))
+            np.testing.assert_array_equal(data[0], obs_a)
+            np.testing.assert_array_equal(data[1], obs_b)
+            np.testing.assert_array_equal(labels[0], lbl_a)
+            np.testing.assert_array_equal(labels[1], lbl_b)
+
+
+class SplitDataTest(unittest.TestCase):
+    def test_shuffles_deterministically_before_splitting_into_disjoint_partitions(self):
+        n = 50
+        data = np.arange(n, dtype=np.int32).reshape(n, 1, 1)
+        labels = np.arange(n, dtype=np.int32).reshape(n, 1) * 10
+
+        with mock.patch.object(agent_module, "_require_ml", return_value=(None, _FakeDataset)):
+            train_a, val_a, test_a = split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=7)
+            train_b, val_b, test_b = split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=7)
+            train_c, val_c, test_c = split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=99)
+
+        self.assertEqual(len(train_a.data), 35)
+        self.assertEqual(len(val_a.data), 5)
+        self.assertEqual(len(test_a.data), 10)
+
+        # Deterministic with identical seed.
+        np.testing.assert_array_equal(train_a.data, train_b.data)
+        np.testing.assert_array_equal(val_a.data, val_b.data)
+        np.testing.assert_array_equal(test_a.data, test_b.data)
+
+        # Different seed produces a different partition.
+        self.assertFalse(np.array_equal(train_a.data, train_c.data))
+
+        # Not sequential unshuffled slicing.
+        all_ids = np.concatenate([train_a.data[:, 0, 0], val_a.data[:, 0, 0], test_a.data[:, 0, 0]])
+        self.assertFalse(np.array_equal(all_ids, np.arange(n)))
+
+        # Disjoint union with preserved (data, label) pairing.
+        self.assertEqual(set(all_ids.tolist()), set(range(n)))
+        self.assertEqual(len(all_ids), n)
+        for ds in (train_a, val_a, test_a):
+            np.testing.assert_array_equal(ds.labels[:, 0], ds.data[:, 0, 0] * 10)
+
+    def test_handles_empty_dataset_and_validates_inputs(self):
+        empty_x = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+        empty_y = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+        with mock.patch.object(agent_module, "_require_ml", return_value=(None, _FakeDataset)):
+            train_ds, val_ds, test_ds = split_data(empty_x, empty_y, seed=0)
+            self.assertEqual(len(train_ds.data), 0)
+            self.assertEqual(len(val_ds.data), 0)
+            self.assertEqual(len(test_ds.data), 0)
+
+            with self.assertRaises(ValueError):
+                split_data(np.zeros((3, 2)), np.zeros((2, 2)))
+            with self.assertRaises(ValueError):
+                split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=0.7, validation_rate=0.5)
+            with self.assertRaises(ValueError):
+                split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=-0.1, validation_rate=0.1)
+            with self.assertRaises(ValueError):
+                split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=float("nan"), validation_rate=0.1)
+
+
+class TrainPipelineTest(unittest.TestCase):
+    def test_default_batch_size_configurable_paths_and_no_val_test_shuffle(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "inputs" / "data.npy"
+            labels_path = root / "inputs" / "labels.npy"
+            model_path = root / "checkpoints" / "nested" / "discard.keras"
+            log_dir = root / "tb" / "run1"
+            data_path.parent.mkdir(parents=True, exist_ok=True)
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+                train(
+                    data_path=data_path,
+                    labels_path=labels_path,
+                    model_path=model_path,
+                    log_dir=log_dir,
+                )
+
+            self.assertTrue(log_dir.is_dir())
+            self.assertEqual(tracker["tensorboard_log_dirs"], [str(log_dir)])
+            self.assertTrue(model_path.exists())
+            self.assertEqual(tracker["loaded_paths"], [])
+            self.assertEqual(len(tracker["created_models"]), 1)
+
+            model = tracker["created_models"][0]
+            self.assertEqual(model.saved_paths, [str(model_path)])
+            self.assertEqual(len(model.fit_calls), 1)
+            fit_call = model.fit_calls[0]
+            train_ds = fit_call["train_ds"]
+            val_ds = fit_call["validation_data"]
+            test_ds = model.evaluated_datasets[0]
+
+            self.assertEqual(train_ds.batch_sizes, [32])
+            self.assertEqual(val_ds.batch_sizes, [32])
+            self.assertEqual(test_ds.batch_sizes, [32])
+            self.assertTrue(train_ds.was_shuffled)
+            self.assertFalse(val_ds.was_shuffled)
+            self.assertFalse(test_ds.was_shuffled)
+
+    def test_rejects_invalid_batch_size_or_empty_dataset(self):
+        fake_keras, _ = _make_fake_keras()
+        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+            for bad_batch_size in (None, 0, -8, False):
+                with self.subTest(batch_size=bad_batch_size):
+                    with self.assertRaises(ValueError):
+                        train("missing_x.npy", "missing_y.npy", batch_size=bad_batch_size)
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                with self.assertRaises(ValueError):
+                    train(root / "missing_x.npy", root / "missing_y.npy")
+
+
+class DiscardModelArchitectureTest(unittest.TestCase):
+    def test_dropout_precedes_output_dense_and_softmax(self):
+        fake_keras, _ = _make_fake_keras()
+        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+            model = create_discard_model()
+
+        # Walk back from Softmax output to Flatten.
+        softmax_node = model.outputs
+        self.assertEqual(softmax_node.op, "Softmax")
+
+        dense_node = softmax_node.parents[0]
+        self.assertEqual(dense_node.op, "Dense")
+        self.assertEqual(dense_node.args, (mahjong_v0.NUM_TILE_ACTIONS,))
+
+        dropout_node = dense_node.parents[0]
+        self.assertEqual(dropout_node.op, "Dropout")
+        self.assertEqual(dropout_node.args, (0.2,))
+
+        flatten_node = dropout_node.parents[0]
+        self.assertEqual(flatten_node.op, "Flatten")
+
+        self.assertEqual(model.inputs.op, "Input")
+        self.assertEqual(model.inputs.kwargs["shape"], mahjong_v0.OBSERVATION_SHAPE)
+
+    def test_load_model_loads_existing_checkpoint_or_creates_new(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            existing = Path(tmp_dir) / "existing.keras"
+            existing.write_text("checkpoint", encoding="utf-8")
+            missing = Path(tmp_dir) / "missing.keras"
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+                load_model(existing)
+                created = load_model(missing)
+
+            self.assertEqual(tracker["loaded_paths"], [str(existing)])
+            self.assertEqual(created.outputs.op, "Softmax")
+
+
+if __name__ == "__main__":
+    unittest.main()
