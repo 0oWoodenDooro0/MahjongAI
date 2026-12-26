@@ -177,6 +177,37 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
             mock_train.assert_called_once()
             self.assertFalse(mock_train.call_args.kwargs["fresh"])
 
+    def test_resume_eval_falls_back_to_last_checkpoint_when_best_model_not_updated(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir) / "exp_resume_eval"
+            self._seed_dataset(out_dir)
+            last_ckpt = out_dir / "last_checkpoint.keras"
+            last_ckpt.write_text("last-ckpt", encoding="utf-8")
+
+            stub_model_agent = mock.Mock()
+            stub_model_agent.__class__.__name__ = "ModelAgent"
+
+            with (
+                mock.patch.object(self.train_script, "train", return_value=(0.2, 0.8)),
+                mock.patch.object(self.train_script, "_configure_runtime"),
+                mock.patch.object(self.train_script, "ModelAgent", return_value=stub_model_agent) as mock_ma,
+                mock.patch.object(self.train_script, "run_agent_in_times"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = self.train_script.main(
+                    [
+                        "--output-dir",
+                        str(out_dir),
+                        "--reuse-data",
+                        "--resume",
+                        "--eval-episodes",
+                        "5",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            mock_ma.assert_called_once_with(discard_path=str(last_ckpt))
+
     def test_skip_generate_raises_when_dataset_missing(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             out_dir = Path(tmp_dir) / "missing"

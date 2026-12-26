@@ -182,11 +182,14 @@ uv run mahjong-train-colab --output-dir data --seed 42 --reuse-data --resume
 uv run mahjong-train-colab --attach --session <session-name> --reuse-data --resume
 ```
 
-You can also invoke `./scripts/train_colab.sh` directly with the same flags. If training is
-interrupted (`Ctrl+C`) or fails mid-run, the runner automatically rescues any saved
-`discard_model.keras`, `discard_data.npy`, and `discard_labels.npy` into `--output-dir` before
-stopping the remote VM (unless `--keep-session` is set). It installs only core environment packages
-plus `--no-deps -e .` so Colab's preinstalled CUDA-enabled TensorFlow/Keras stays intact.
+You can also invoke `./scripts/train_colab.sh` directly with the same flags. After every epoch,
+training writes `last_checkpoint.keras` and `training_state.json` alongside the best
+`discard_model.keras` so `--resume` continues from the exact next epoch with preserved Adam
+optimizer state, learning rate, and callback thresholds (without overwriting an earlier best model).
+If training is interrupted (`Ctrl+C`) or fails mid-run, the runner automatically rescues saved
+checkpoints, training state, and dataset files into `--output-dir` before stopping the remote VM
+(unless `--keep-session` is set). It installs only core environment packages plus `--no-deps -e .`
+so Colab's preinstalled CUDA-enabled TensorFlow/Keras stays intact.
 
 #### Local training
 

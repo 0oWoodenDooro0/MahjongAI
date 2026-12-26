@@ -562,6 +562,279 @@ class TrainPipelineTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     train(root / "missing_x.npy", root / "missing_y.npy")
 
+    def test_resume_loads_last_checkpoint_preserves_optimizer_and_restores_state(self):
+        import json
+
+        class _StatefulCallback:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.best = kwargs.get("initial_value_threshold")
+                self.wait = 0
+                self.best_epoch = 0
+
+            def on_train_begin(self, logs=None):
+                # Mirror Keras EarlyStopping / ReduceLROnPlateau reset behavior.
+                self.best = None
+                self.wait = 0
+                self.best_epoch = 0
+
+            def on_epoch_end(self, epoch, logs=None):
+                val = (logs or {}).get("val_categorical_accuracy")
+                if self.best is None or (val is not None and val > self.best):
+                    self.best = val
+                    self.wait = 0
+                    self.best_epoch = epoch
+                else:
+                    self.wait += 1
+
+        class _CheckpointCallback:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.best = kwargs.get("initial_value_threshold")
+
+            def on_train_begin(self, logs=None):
+                pass
+
+            def on_epoch_end(self, epoch, logs=None):
+                val = (logs or {}).get("val_categorical_accuracy")
+                if self.best is None or (val is not None and val > self.best):
+                    self.best = val
+                    Path(self.kwargs["filepath"]).write_text(f"best-epoch-{epoch}", encoding="utf-8")
+
+        class _BaseCallback:
+            def __init__(self):
+                self.model = None
+
+            def set_model(self, model):
+                self.model = model
+
+        class _ResumableFakeModel:
+            def __init__(self):
+                self.optimizer = type("_Opt", (), {"learning_rate": 0.0001})()
+                self.compiled = None
+                self.fit_calls: list[dict] = []
+                self.saved_paths: list[str] = []
+                self.evaluated_datasets: list[FakeDataset] = []
+                self.observed_on_train_begin: dict = {}
+
+            def compile(self, **kwargs):
+                self.compiled = kwargs
+
+            def fit(self, train_ds, epochs=1, validation_data=None, callbacks=None, initial_epoch=0):
+                cb_list = list(callbacks or [])
+                self.fit_calls.append(
+                    {
+                        "epochs": epochs,
+                        "initial_epoch": initial_epoch,
+                        "callbacks": cb_list,
+                    }
+                )
+                for cb in cb_list:
+                    if hasattr(cb, "set_model"):
+                        cb.set_model(self)
+                for cb in cb_list:
+                    if hasattr(cb, "on_train_begin"):
+                        cb.on_train_begin({})
+                es_cb = next(cb for cb in cb_list if isinstance(cb, _StatefulCallback) and cb.kwargs.get("patience") == 10)
+                rlr_cb = next(cb for cb in cb_list if isinstance(cb, _StatefulCallback) and cb.kwargs.get("patience") == 5)
+                self.observed_on_train_begin = {
+                    "es_best": es_cb.best,
+                    "es_wait": es_cb.wait,
+                    "es_best_epoch": es_cb.best_epoch,
+                    "rlr_best": rlr_cb.best,
+                    "rlr_wait": rlr_cb.wait,
+                }
+                # Simulate one epoch (epoch index = initial_epoch) with val_acc worse than 0.68.
+                logs = {"val_categorical_accuracy": 0.60}
+                for cb in cb_list:
+                    if hasattr(cb, "on_epoch_end"):
+                        cb.on_epoch_end(initial_epoch, logs)
+
+            def save(self, path):
+                Path(path).write_text("saved-weights", encoding="utf-8")
+                self.saved_paths.append(str(path))
+
+            def evaluate(self, test_ds):
+                self.evaluated_datasets.append(test_ds)
+                return (0.2, 0.8)
+
+        loaded_paths: list[str] = []
+        created_models: list[_ResumableFakeModel] = []
+        checkpoint_cbs: list[_CheckpointCallback] = []
+
+        class _Saving:
+            @staticmethod
+            def load_model(path):
+                loaded_paths.append(str(path))
+                m = _ResumableFakeModel()
+                created_models.append(m)
+                return m
+
+        class _Callbacks:
+            Callback = _BaseCallback
+
+            @staticmethod
+            def TensorBoard(log_dir):
+                return ("TensorBoard", str(log_dir))
+
+            @staticmethod
+            def EarlyStopping(**kwargs):
+                return _StatefulCallback(**kwargs)
+
+            @staticmethod
+            def ReduceLROnPlateau(**kwargs):
+                return _StatefulCallback(**kwargs)
+
+            @staticmethod
+            def ModelCheckpoint(**kwargs):
+                cb = _CheckpointCallback(**kwargs)
+                checkpoint_cbs.append(cb)
+                return cb
+
+        fake_keras = type(
+            "_FakeKeras",
+            (),
+            {
+                "saving": _Saving,
+                "callbacks": _Callbacks,
+                "optimizers": type("_OptMod", (), {"Adam": staticmethod(lambda **kw: ("Adam", kw))}),
+                "losses": type("_LossMod", (), {"CategoricalCrossentropy": staticmethod(lambda: "cc")}),
+                "metrics": type("_MetMod", (), {"CategoricalAccuracy": staticmethod(lambda: "ca")}),
+            },
+        )()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            model_path = root / "discard_model.keras"
+            last_ckpt_path = root / "last_checkpoint.keras"
+            state_path = root / "training_state.json"
+
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+            model_path.write_text("prior-best-0.68", encoding="utf-8")
+            last_ckpt_path.write_text("prior-epoch-12", encoding="utf-8")
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "completed_epoch": 12,
+                        "best_val_categorical_accuracy": 0.68,
+                        "best_epoch": 9,
+                        "early_stopping_wait": 3,
+                        "reduce_lr_wait": 1,
+                        "learning_rate": 0.0001,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        lr=0.001,
+                        epochs=20,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        fresh=False,
+                    )
+
+            # Loaded last_checkpoint.keras first (and best discard_model.keras for evaluation).
+            self.assertEqual(loaded_paths[0], str(last_ckpt_path))
+            resumed_model = created_models[0]
+            self.assertIsNone(resumed_model.compiled)
+            self.assertEqual(resumed_model.fit_calls[0]["initial_epoch"], 12)
+            self.assertEqual(resumed_model.fit_calls[0]["epochs"], 20)
+            self.assertEqual(checkpoint_cbs[0].kwargs.get("initial_value_threshold"), 0.68)
+            self.assertEqual(
+                resumed_model.observed_on_train_begin,
+                {
+                    "es_best": 0.68,
+                    "es_wait": 3,
+                    "es_best_epoch": 9,
+                    "rlr_best": 0.68,
+                    "rlr_wait": 1,
+                },
+            )
+            # Prior best model must NOT be overwritten when resumed epoch (0.60) < 0.68.
+            self.assertEqual(model_path.read_text(encoding="utf-8"), "prior-best-0.68")
+            # Last checkpoint and training_state.json must be updated to epoch 13.
+            self.assertEqual(last_ckpt_path.read_text(encoding="utf-8"), "saved-weights")
+            new_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(new_state["completed_epoch"], 13)
+            self.assertAlmostEqual(new_state["best_val_categorical_accuracy"], 0.68)
+            self.assertEqual(new_state["best_epoch"], 9)
+            self.assertEqual(new_state["early_stopping_wait"], 4)
+            self.assertEqual(new_state["reduce_lr_wait"], 2)
+
+    def test_fresh_run_clears_stale_training_state_and_last_checkpoint(self):
+        import json
+
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            model_path = root / "discard_model.keras"
+            last_ckpt_path = root / "last_checkpoint.keras"
+            state_path = root / "training_state.json"
+
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+            last_ckpt_path.write_text("stale-last", encoding="utf-8")
+            state_path.write_text(json.dumps({"completed_epoch": 15}), encoding="utf-8")
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        epochs=5,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        fresh=True,
+                    )
+
+            self.assertFalse(state_path.exists())
+            self.assertFalse(last_ckpt_path.exists())
+            self.assertEqual(len(tracker["created_models"]), 1)
+            self.assertIsNotNone(tracker["created_models"][0].compiled)
+
+    def test_resume_skips_fit_when_completed_epoch_already_reached_target(self):
+        import json
+
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            model_path = root / "discard_model.keras"
+            last_ckpt_path = root / "last_checkpoint.keras"
+            state_path = root / "training_state.json"
+
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+            last_ckpt_path.write_text("done-ckpt", encoding="utf-8")
+            state_path.write_text(json.dumps({"completed_epoch": 10}), encoding="utf-8")
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        epochs=10,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        fresh=False,
+                    )
+
+            self.assertEqual(len(tracker["created_models"][0].fit_calls), 0)
+            self.assertEqual(len(tracker["created_models"][0].evaluated_datasets), 1)
+            self.assertIn("10/10", buf.getvalue())
+
 
 class DiscardModelArchitectureTest(unittest.TestCase):
     def test_dropout_precedes_output_dense_and_softmax(self):
