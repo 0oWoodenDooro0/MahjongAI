@@ -113,8 +113,12 @@ class MahjongEnv(AECEnv):
             self._was_dead_step(action)
             return
 
-        if action is None or isinstance(action, (bool, np.bool_)):
-            raise ValueError(f"Invalid action {action!r} for live agent {self.agent_selection}")
+        if isinstance(action, (bool, np.bool_)) or not isinstance(
+            action, (int, np.integer)
+        ):
+            raise ValueError(
+                f"Invalid action {action!r} for live agent {self.agent_selection}"
+            )
 
         agent = self.agent_selection
         action_int = int(action)

@@ -9,6 +9,12 @@ from env.mahjong_v0 import ACTION_SPACE_SIZE, NUM_TILE_ACTIONS, PASS_ACTION
 from mahjong import Hand, Tile
 
 
+def _accept_mask(mask: np.ndarray) -> np.ndarray:
+    accept_mask = mask.copy()
+    accept_mask[PASS_ACTION] = 0
+    return accept_mask
+
+
 class Agent(ABC):
     @abstractmethod
     def action(self, agent: str, action_space: Discrete, observation_space: Dict[str, Any],
@@ -61,9 +67,7 @@ class AlgorithmAgent(Agent):
             result = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
             result[:NUM_TILE_ACTIONS] = self.tile_score(info["hand"], info["dark"])
             return result
-        accept_mask = mask.copy()
-        accept_mask[PASS_ACTION] = 0
-        return accept_mask
+        return _accept_mask(mask)
 
     def tile_score(self, tiles: List[Tile], dark: List[Tile]) -> Sequence[int]:
         parameter = [10, 5, 1]
@@ -112,6 +116,4 @@ class ModelAgent(Agent):
             result = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
             result[max_index] = 1
             return result
-        accept_mask = mask.copy()
-        accept_mask[PASS_ACTION] = 0
-        return accept_mask
+        return _accept_mask(mask)

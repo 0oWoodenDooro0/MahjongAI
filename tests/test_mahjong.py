@@ -176,6 +176,16 @@ class TestMahjongEnv(TestCase):
             env.step(int(illegal_actions[0]))
         env.close()
 
+        raw = mahjong_v0.raw_env()
+        raw.reset(seed=0)
+        raw_obs, _, _, _, _ = raw.last()
+        legal_action = int(np.flatnonzero(raw_obs["action_mask"])[0])
+        with self.assertRaises(ValueError):
+            raw.step(float(legal_action) + 0.5)
+        with self.assertRaises(ValueError):
+            raw.step(None)
+        raw.close()
+
     def test_algorithm_and_random_agents_play_complete_episodes(self):
         for policy in (AlgorithmAgent(), RandomAgent()):
             state = run_in_agent(policy, render_mode=None, seed=1)
