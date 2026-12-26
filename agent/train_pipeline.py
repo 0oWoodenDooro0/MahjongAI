@@ -31,7 +31,7 @@ from agent import (
     run_agent_in_times,
     train,
 )
-from agent.agent import DEFAULT_DATA_DIR, DEFAULT_SPLIT_SEED
+from agent.agent import DEFAULT_DATA_DIR, DEFAULT_SPLIT_SEED, get_last_checkpoint_path
 from env import mahjong_v0
 
 DEFAULT_EPISODES = 2000
@@ -284,18 +284,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Stage 4: Evaluate trained model alongside teacher baseline on disjoint seeds
     if args.eval_episodes > 0:
         eval_seed = args.eval_seed if args.eval_seed is not None else args.seed + args.episodes
+        last_checkpoint_path = get_last_checkpoint_path(model_path)
+        eval_model_path = (
+            model_path if model_path.exists() or not last_checkpoint_path.exists() else last_checkpoint_path
+        )
         print(
             f"[train] Stage 4/4: Evaluating ModelAgent vs {args.agent} baseline "
-            f"over {args.eval_episodes} episodes (seed={eval_seed})"
+            f"over {args.eval_episodes} episodes (seed={eval_seed}, model={eval_model_path.name})"
         )
         print("[train] --- ModelAgent ---")
-        run_agent_in_times(ModelAgent(discard_path=str(model_path)), times=args.eval_episodes, seed=eval_seed)
+        run_agent_in_times(ModelAgent(discard_path=str(eval_model_path)), times=args.eval_episodes, seed=eval_seed)
         print(f"[train] --- {type(teacher).__name__} baseline ---")
         run_agent_in_times(teacher, times=args.eval_episodes, seed=eval_seed)
     else:
         print("[train] Stage 4/4: Skipping evaluation (--eval-episodes 0).")
 
-    print(f"[train] Done. Model saved to {model_path}")
+    saved_path = model_path if model_path.exists() else get_last_checkpoint_path(model_path)
+    print(f"[train] Done. Model saved to {saved_path}")
     return 0
 
 

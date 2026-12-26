@@ -1,5 +1,7 @@
 import argparse
 import dataclasses
+import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Dict, Sequence, SupportsIndex
@@ -17,6 +19,135 @@ DEFAULT_MODEL_PATH = DEFAULT_DATA_DIR / "discard_model.keras"
 DEFAULT_LOG_DIR = DEFAULT_DATA_DIR / "logs"
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_SPLIT_SEED = 42
+LAST_CHECKPOINT_FILENAME = "last_checkpoint.keras"
+TRAINING_STATE_FILENAME = "training_state.json"
+
+
+def get_last_checkpoint_path(model_path: str | os.PathLike[str] = DEFAULT_MODEL_PATH) -> Path:
+    return Path(model_path).with_name(LAST_CHECKPOINT_FILENAME)
+
+
+def get_training_state_path(model_path: str | os.PathLike[str] = DEFAULT_MODEL_PATH) -> Path:
+    return Path(model_path).with_name(TRAINING_STATE_FILENAME)
+
+
+def _load_training_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Training state at {state_path} must be a JSON object")
+
+    state: dict[str, Any] = {}
+    for int_key in ("completed_epoch", "best_epoch", "early_stopping_wait", "reduce_lr_wait"):
+        if int_key in raw and raw[int_key] is not None:
+            value = raw[int_key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"Invalid {int_key!r} in {state_path}: {value!r}")
+            state[int_key] = value
+
+    best_val = raw.get("best_val_categorical_accuracy")
+    if best_val is not None:
+        if isinstance(best_val, bool) or not isinstance(best_val, (int, float)) or not math.isfinite(best_val):
+            raise ValueError(f"Invalid 'best_val_categorical_accuracy' in {state_path}: {best_val!r}")
+        state["best_val_categorical_accuracy"] = float(best_val)
+
+    lr_val = raw.get("learning_rate")
+    if lr_val is not None:
+        if isinstance(lr_val, bool) or not isinstance(lr_val, (int, float)) or not math.isfinite(lr_val):
+            raise ValueError(f"Invalid 'learning_rate' in {state_path}: {lr_val!r}")
+        state["learning_rate"] = float(lr_val)
+
+    return state
+
+
+def _write_training_state(state_path: Path, state: dict[str, Any]) -> None:
+    part_path = state_path.with_name(f".{state_path.name}.part")
+    part_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    part_path.replace(state_path)
+
+
+def _extract_learning_rate(model: Any) -> float | None:
+    optimizer = getattr(model, "optimizer", None)
+    if optimizer is None:
+        return None
+    lr_attr = getattr(optimizer, "learning_rate", None)
+    if lr_attr is None:
+        return None
+    try:
+        value = float(lr_attr)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _build_training_state_callback(
+    *,
+    callbacks_module: Any,
+    last_checkpoint_path: Path,
+    state_path: Path,
+    early_stopping: Any,
+    reduce_lr: Any,
+    resumed_state: dict[str, Any],
+):
+    base_cls = getattr(callbacks_module, "Callback", object)
+
+    class _TrainingStateCallback(base_cls):
+        def __init__(self):
+            if base_cls is not object:
+                super().__init__()
+            self.best_val_acc: float | None = resumed_state.get("best_val_categorical_accuracy")
+            self.best_epoch: int = int(resumed_state.get("best_epoch", 0))
+            self.improved_this_run: bool = False
+            self._restored_es_wait: int = int(resumed_state.get("early_stopping_wait", 0))
+            self._restored_rlr_wait: int = int(resumed_state.get("reduce_lr_wait", 0))
+
+        def on_train_begin(self, logs=None):
+            if self.best_val_acc is None:
+                return
+            if hasattr(early_stopping, "best"):
+                early_stopping.best = self.best_val_acc
+            if hasattr(early_stopping, "wait"):
+                early_stopping.wait = self._restored_es_wait
+            if hasattr(early_stopping, "best_epoch"):
+                early_stopping.best_epoch = self.best_epoch
+            if hasattr(reduce_lr, "best"):
+                reduce_lr.best = self.best_val_acc
+            if hasattr(reduce_lr, "wait"):
+                reduce_lr.wait = self._restored_rlr_wait
+
+        def on_epoch_end(self, epoch, logs=None):
+            val_acc = (logs or {}).get("val_categorical_accuracy")
+            if val_acc is not None:
+                val_float = float(val_acc)
+                if math.isfinite(val_float) and (self.best_val_acc is None or val_float > self.best_val_acc):
+                    self.best_val_acc = val_float
+                    self.best_epoch = int(epoch)
+                    self.improved_this_run = True
+
+            model = getattr(self, "model", None)
+            if model is not None:
+                tmp_ckpt = last_checkpoint_path.with_name(f".{last_checkpoint_path.stem}.tmp{last_checkpoint_path.suffix}")
+                try:
+                    model.save(str(tmp_ckpt))
+                    tmp_ckpt.replace(last_checkpoint_path)
+                except Exception:
+                    tmp_ckpt.unlink(missing_ok=True)
+                    raise
+
+            es_wait = int(getattr(early_stopping, "wait", 0) or 0)
+            rlr_wait = int(getattr(reduce_lr, "wait", 0) or 0)
+            state_payload = {
+                "completed_epoch": int(epoch) + 1,
+                "best_val_categorical_accuracy": self.best_val_acc,
+                "best_epoch": int(self.best_epoch),
+                "early_stopping_wait": es_wait,
+                "reduce_lr_wait": rlr_wait,
+                "learning_rate": _extract_learning_rate(model),
+            }
+            _write_training_state(state_path, state_payload)
+
+    return _TrainingStateCallback()
 
 
 def _ensure_parent_dir(path: str | os.PathLike[str]) -> Path:
@@ -227,19 +358,42 @@ def train(
     tensorboard_callback = callbacks.TensorBoard(log_dir=str(log_dir_path))
 
     model_target = _ensure_parent_dir(model_path)
-    discard_model = create_discard_model() if fresh else load_model(model_target)
-    optimizer = optimizers.Adam(learning_rate=lr)
-    discard_model.compile(
-        optimizer=optimizer,
-        loss=losses.CategoricalCrossentropy(),
-        metrics=[metrics.CategoricalAccuracy()],
-    )
-    checkpoint_callback = callbacks.ModelCheckpoint(
-        filepath=str(model_target),
-        monitor="val_categorical_accuracy",
-        mode="max",
-        save_best_only=True,
-    )
+    last_checkpoint_path = get_last_checkpoint_path(model_target)
+    state_path = get_training_state_path(model_target)
+
+    if fresh:
+        last_checkpoint_path.unlink(missing_ok=True)
+        state_path.unlink(missing_ok=True)
+        resumed_state: dict[str, Any] = {}
+        discard_model = create_discard_model()
+    else:
+        resumed_state = _load_training_state(state_path)
+        load_source = last_checkpoint_path if last_checkpoint_path.exists() else model_target
+        discard_model = load_model(load_source)
+
+    should_compile = fresh or getattr(discard_model, "optimizer", None) is None
+    if should_compile:
+        optimizer = optimizers.Adam(learning_rate=lr)
+        discard_model.compile(
+            optimizer=optimizer,
+            loss=losses.CategoricalCrossentropy(),
+            metrics=[metrics.CategoricalAccuracy()],
+        )
+    else:
+        preserved_lr = _extract_learning_rate(discard_model)
+        print(f"[train] Preserving loaded optimizer state (lr={preserved_lr}).")
+
+    initial_epoch = int(resumed_state.get("completed_epoch", 0))
+    restored_best = resumed_state.get("best_val_categorical_accuracy")
+    checkpoint_kwargs: dict[str, Any] = {
+        "filepath": str(model_target),
+        "monitor": "val_categorical_accuracy",
+        "mode": "max",
+        "save_best_only": True,
+    }
+    if restored_best is not None:
+        checkpoint_kwargs["initial_value_threshold"] = restored_best
+    checkpoint_callback = callbacks.ModelCheckpoint(**checkpoint_kwargs)
     early_stopping = callbacks.EarlyStopping(
         monitor="val_categorical_accuracy",
         mode="max",
@@ -253,14 +407,39 @@ def train(
         patience=5,
         min_lr=1e-6,
     )
-    discard_model.fit(
-        train_discard_dataset,
-        epochs=epochs,
-        validation_data=validation_discard_dataset,
-        callbacks=[tensorboard_callback, checkpoint_callback, early_stopping, reduce_lr],
+    state_callback = _build_training_state_callback(
+        callbacks_module=callbacks,
+        last_checkpoint_path=last_checkpoint_path,
+        state_path=state_path,
+        early_stopping=early_stopping,
+        reduce_lr=reduce_lr,
+        resumed_state=resumed_state,
     )
-    discard_model.save(str(model_target))
-    loss, accuracy = discard_model.evaluate(test_discard_dataset)
+
+    if initial_epoch >= epochs:
+        print(
+            f"[train] Checkpoint already completed epoch {initial_epoch}/{epochs}; "
+            "skipping fit (pass a larger --epochs to continue)."
+        )
+    else:
+        fit_kwargs: dict[str, Any] = {
+            "epochs": epochs,
+            "validation_data": validation_discard_dataset,
+            "callbacks": [tensorboard_callback, checkpoint_callback, early_stopping, reduce_lr, state_callback],
+        }
+        if initial_epoch > 0:
+            fit_kwargs["initial_epoch"] = initial_epoch
+        discard_model.fit(train_discard_dataset, **fit_kwargs)
+
+        if fresh and not state_callback.improved_this_run:
+            discard_model.save(str(model_target))
+        elif not fresh and not model_target.exists() and restored_best is None:
+            discard_model.save(str(model_target))
+
+    eval_model = discard_model
+    if not fresh and not state_callback.improved_this_run and model_target.exists() and last_checkpoint_path.exists():
+        eval_model = load_model(model_target)
+    loss, accuracy = eval_model.evaluate(test_discard_dataset)
     print(f"{loss=}")
     print(f"{accuracy=}")
     return loss, accuracy

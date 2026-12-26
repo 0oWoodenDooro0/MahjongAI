@@ -164,6 +164,8 @@ class ColabGpuFallbackTest(unittest.TestCase):
         def _fake_run(cmd, **kwargs):
             if "exec" in cmd:
                 exec_scripts.append(kwargs["input"])
+            if "download" in cmd:
+                Path(cmd[-1]).write_bytes(b"downloaded")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -246,6 +248,8 @@ class ColabGpuFallbackTest(unittest.TestCase):
 
         def _fake_run(cmd, **kwargs):
             calls.append(list(cmd))
+            if "download" in cmd:
+                Path(cmd[-1]).write_bytes(b"downloaded")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -342,7 +346,7 @@ class ColabGpuFallbackTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             if "download" in cmd:
                 remote_path, local_path = cmd[-2], Path(cmd[-1])
-                if remote_path.endswith("discard_model.keras"):
+                if not remote_path.endswith(".npy"):
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
                 local_path.write_bytes(f"content:{remote_path}".encode())
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -424,6 +428,14 @@ class ColabGpuFallbackTest(unittest.TestCase):
                     )
 
             self.assertEqual(
+                (out_dir / "training_state.json").read_bytes(),
+                b"saved:/content/output/training_state.json",
+            )
+            self.assertEqual(
+                (out_dir / "last_checkpoint.keras").read_bytes(),
+                b"saved:/content/output/last_checkpoint.keras",
+            )
+            self.assertEqual(
                 (out_dir / "discard_model.keras").read_bytes(),
                 b"saved:/content/output/discard_model.keras",
             )
@@ -438,7 +450,7 @@ class ColabGpuFallbackTest(unittest.TestCase):
 
         download_indices = [i for i, cmd in enumerate(calls) if "download" in cmd]
         stop_indices = [i for i, cmd in enumerate(calls) if "stop" in cmd]
-        self.assertEqual(len(download_indices), 3)
+        self.assertEqual(len(download_indices), 5)
         self.assertEqual(len(stop_indices), 1)
         self.assertLess(max(download_indices), stop_indices[0])
         out_text = stdout_buf.getvalue()
@@ -458,6 +470,8 @@ class ColabGpuFallbackTest(unittest.TestCase):
 
         def _fake_run(cmd, **kwargs):
             calls.append(list(cmd))
+            if "download" in cmd:
+                Path(cmd[-1]).write_bytes(b"downloaded")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -531,6 +545,229 @@ class ColabGpuFallbackTest(unittest.TestCase):
         mock_provision.assert_not_called()
         self.assertIn("HTTP 401 Unauthorized", stderr_buf.getvalue())
         self.assertIn(["colab", "stop", "-s", "mahjong-live-stop"], calls)
+
+    def test_upload_file_chunks_large_artifact_retries_and_verifies_reassembly(self):
+        import hashlib
+        from agent import colab_train
+
+        payload = b"0123456789abcdefghijKLMNO"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        uploaded_parts: dict[str, bytes] = {}
+        exec_calls: list[tuple[list[str], str]] = []
+        chunk1_attempts = 0
+
+        def _fake_run(cmd, **kwargs):
+            nonlocal chunk1_attempts
+            if "upload" in cmd:
+                local_chunk = Path(cmd[-2])
+                remote_chunk = cmd[-1]
+                if remote_chunk.endswith(".part.0001"):
+                    chunk1_attempts += 1
+                    if chunk1_attempts == 1:
+                        return subprocess.CompletedProcess(
+                            cmd, 1, stdout="", stderr="TimeoutError('The write operation timed out')"
+                        )
+                uploaded_parts[remote_chunk] = local_chunk.read_bytes()
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "exec" in cmd:
+                exec_calls.append((list(cmd), kwargs["input"]))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_file = Path(tmp_dir) / "discard_model.keras"
+            src_file.write_bytes(payload)
+
+            with (
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                colab_train._upload_file(
+                    colab_prefix=["colab"],
+                    session="mahjong-chunk-test",
+                    local_path=src_file,
+                    remote_path="/content/output/discard_model.keras",
+                    chunk_size=10,
+                    max_attempts=3,
+                )
+
+        self.assertEqual(chunk1_attempts, 2)
+        self.assertEqual(
+            sorted(uploaded_parts.keys()),
+            [
+                "/content/output/.upload_parts/discard_model.keras.part.0000",
+                "/content/output/.upload_parts/discard_model.keras.part.0001",
+                "/content/output/.upload_parts/discard_model.keras.part.0002",
+            ],
+        )
+        self.assertEqual(len(exec_calls), 1)
+        reassemble_cmd, reassemble_script = exec_calls[0]
+        ast.parse(reassemble_script, feature_version=(3, 10))
+        self.assertIn("MAHJONG_PART_COUNT=3", reassemble_cmd)
+        self.assertIn(f"MAHJONG_EXPECTED_SHA256={expected_sha}", reassemble_cmd)
+
+        # Execute the remote reassembly script locally against the captured chunks.
+        with tempfile.TemporaryDirectory() as remote_tmp:
+            remote_root = Path(remote_tmp)
+            parts_dir = remote_root / ".upload_parts"
+            parts_dir.mkdir()
+            for remote_chunk, chunk_bytes in uploaded_parts.items():
+                (parts_dir / Path(remote_chunk).name).write_bytes(chunk_bytes)
+            target_file = remote_root / "discard_model.keras"
+
+            fake_env = {
+                "MAHJONG_PARTS_DIR": str(parts_dir),
+                "MAHJONG_PART_PREFIX": "discard_model.keras.part.",
+                "MAHJONG_PART_COUNT": "3",
+                "MAHJONG_TARGET_PATH": str(target_file),
+                "MAHJONG_EXPECTED_SHA256": expected_sha,
+            }
+            with (
+                mock.patch.dict("os.environ", fake_env, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                exec(compile(reassemble_script, "<colab-reassemble>", "exec"), {})
+
+            self.assertEqual(target_file.read_bytes(), payload)
+            self.assertEqual(list(parts_dir.iterdir()), [])
+
+            # Checksum mismatch must fail without writing target and still clean up part files.
+            for remote_chunk, chunk_bytes in uploaded_parts.items():
+                (parts_dir / Path(remote_chunk).name).write_bytes(chunk_bytes)
+            bad_target = remote_root / "bad_model.keras"
+            bad_env = {
+                **fake_env,
+                "MAHJONG_TARGET_PATH": str(bad_target),
+                "MAHJONG_EXPECTED_SHA256": "0" * 64,
+            }
+            with (
+                mock.patch.dict("os.environ", bad_env, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(RuntimeError):
+                    exec(compile(reassemble_script, "<colab-reassemble-bad>", "exec"), {})
+
+            self.assertFalse(bad_target.exists())
+            self.assertEqual(list(parts_dir.iterdir()), [])
+
+    def test_upload_file_raises_after_exhausting_chunk_retries(self):
+        from agent import colab_train
+
+        upload_attempts = 0
+
+        def _fake_run(cmd, **kwargs):
+            nonlocal upload_attempts
+            upload_attempts += 1
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="write timed out")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src_file = Path(tmp_dir) / "discard_model.keras"
+            src_file.write_bytes(b"0123456789abcdef")
+
+            with (
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(RuntimeError):
+                    colab_train._upload_file(
+                        colab_prefix=["colab"],
+                        session="mahjong-chunk-fail",
+                        local_path=src_file,
+                        remote_path="/content/output/discard_model.keras",
+                        chunk_size=10,
+                        max_attempts=3,
+                    )
+
+        self.assertEqual(upload_attempts, 3)
+
+    def test_main_resume_prefers_last_checkpoint_and_preserves_local_best_when_unbeaten(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "download" in cmd:
+                remote_path, local_path = cmd[-2], Path(cmd[-1])
+                if remote_path.endswith("discard_model.keras"):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
+                local_path.write_bytes(f"updated:{remote_path}".encode())
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            (out_dir / "discard_data.npy").write_bytes(b"data")
+            (out_dir / "discard_labels.npy").write_bytes(b"labels")
+            (out_dir / "discard_model.keras").write_bytes(b"local-best-model")
+            (out_dir / "last_checkpoint.keras").write_bytes(b"epoch-12-ckpt")
+            (out_dir / "training_state.json").write_text('{"completed_epoch": 12}', encoding="utf-8")
+
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--session",
+                        "mahjong-state-resume",
+                        "--output-dir",
+                        tmp_dir,
+                        "--reuse-data",
+                        "--resume",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            # Local best model must remain untouched when remote did not improve upon it.
+            self.assertEqual((out_dir / "discard_model.keras").read_bytes(), b"local-best-model")
+            self.assertEqual(
+                (out_dir / "last_checkpoint.keras").read_bytes(),
+                b"updated:/content/output/last_checkpoint.keras",
+            )
+            self.assertEqual(
+                (out_dir / "training_state.json").read_bytes(),
+                b"updated:/content/output/training_state.json",
+            )
+
+        setup_idx = next(i for i, cmd in enumerate(calls) if "exec" in cmd and "--env" not in cmd)
+        train_idx = next(i for i, cmd in enumerate(calls) if "exec" in cmd and "--env" in cmd)
+        artifact_uploads = [cmd[-1] for cmd in calls[setup_idx + 1 : train_idx] if "upload" in cmd]
+        self.assertEqual(
+            artifact_uploads,
+            [
+                "/content/output/discard_data.npy",
+                "/content/output/discard_labels.npy",
+                "/content/output/last_checkpoint.keras",
+                "/content/output/training_state.json",
+            ],
+        )
+
+    def test_download_atomic_fails_when_cli_exits_zero_without_writing_file(self):
+        from agent import colab_train
+
+        def _fake_run(cmd, **kwargs):
+            # Simulate a broken CLI that exits 0 without writing the downloaded file.
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target = Path(tmp_dir) / "discard_model.keras"
+            with mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run):
+                status, detail = colab_train._download_atomic(
+                    colab_prefix=["colab"],
+                    session="mahjong-empty-dl",
+                    remote_path="/content/output/discard_model.keras",
+                    target_path=target,
+                )
+
+        self.assertEqual(status, "error")
+        self.assertIn("without writing", detail)
+        self.assertFalse(target.exists())
 
 
 class ProjectScriptsEntryPointTest(unittest.TestCase):
