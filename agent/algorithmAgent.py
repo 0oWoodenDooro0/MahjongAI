@@ -5,7 +5,12 @@ import numpy as np
 from gymnasium.spaces import Discrete
 from keras import saving
 
-from env.mahjong_v0 import ACTION_SPACE_SIZE, NUM_TILE_ACTIONS, PASS_ACTION
+from env.mahjong_v0 import (
+    ACTION_SPACE_SIZE,
+    NUM_TILE_ACTIONS,
+    OBSERVATION_SHAPE,
+    PASS_ACTION,
+)
 from mahjong import Hand, Tile
 
 
@@ -106,7 +111,8 @@ class ModelAgent(Agent):
         mask = observation_space["action_mask"]
         if np.any(mask[:NUM_TILE_ACTIONS]):
             predict = self.discard_model.predict(
-                observation_space["observation"].reshape((1, 20, 34)), verbose=0
+                observation_space["observation"].reshape((1, *OBSERVATION_SHAPE)),
+                verbose=0,
             ).reshape(NUM_TILE_ACTIONS)
             predict = np.multiply(predict, mask[:NUM_TILE_ACTIONS])
             if not np.any(predict):

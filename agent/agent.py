@@ -24,8 +24,8 @@ MAX_EPISODES = 1000
 
 
 def create_discard_model():
-    inputs = layers.Input(shape=(20, 34))
-    reshape = layers.Reshape((20, 34, 1))(inputs)
+    inputs = layers.Input(shape=mahjong_v0.OBSERVATION_SHAPE)
+    reshape = layers.Reshape((*mahjong_v0.OBSERVATION_SHAPE, 1))(inputs)
     conv2d_1 = layers.Conv2D(256, (4, 1))(reshape)
     state = conv2d_1
     for _ in range(50):
@@ -99,8 +99,8 @@ def make_train_data(agent: Agent, data_path: str, labels_path: str, times=1):
     win_times = 0
     win_steps = []
     none_win_steps = []
-    discard_data = np.empty((0, 20, 34))
-    discard_labels = np.empty((0, 34))
+    discard_data = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE))
+    discard_labels = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS))
     for _ in range(times):
         state = run_in_agent(agent)
         discard_data = np.append(discard_data, state["discard_input"], axis=0)
@@ -136,8 +136,8 @@ def run_agent_in_times(agent: Agent, times=1000):
 
 
 def train(data_path, labels_path, lr=0.001, epochs=1, batch_size=None):
-    discard_input_data = load_np_data(data_path, (0, 20, 34))
-    discard_output_data = load_np_data(labels_path, (0, 34))
+    discard_input_data = load_np_data(data_path, (0, *mahjong_v0.OBSERVATION_SHAPE))
+    discard_output_data = load_np_data(labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS))
 
     train_discard_dataset, validation_discard_dataset, test_discard_dataset = split_data(discard_input_data,
                                                                                          discard_output_data)
