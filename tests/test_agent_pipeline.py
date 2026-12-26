@@ -22,55 +22,7 @@ from agent import (
     train,
 )
 from env import mahjong_v0
-
-
-class _FakeDataset:
-    def __init__(self, data, labels, *, was_shuffled: bool = False, batch_sizes: list[int] | None = None):
-        self.data = np.asarray(data)
-        self.labels = np.asarray(labels)
-        self.was_shuffled = was_shuffled
-        self.batch_sizes = list(batch_sizes or [])
-
-    @classmethod
-    def from_tensor_slices(cls, pair):
-        data, labels = pair
-        return cls(data, labels)
-
-    def take(self, count: int):
-        return _FakeDataset(
-            self.data[:count],
-            self.labels[:count],
-            was_shuffled=self.was_shuffled,
-            batch_sizes=self.batch_sizes,
-        )
-
-    def skip(self, count: int):
-        return _FakeDataset(
-            self.data[count:],
-            self.labels[count:],
-            was_shuffled=self.was_shuffled,
-            batch_sizes=self.batch_sizes,
-        )
-
-    def shuffle(self, buffer_size: int, seed=None, reshuffle_each_iteration=None):
-        if buffer_size <= 0:
-            raise ValueError("buffer_size must be > 0")
-        return _FakeDataset(
-            self.data,
-            self.labels,
-            was_shuffled=True,
-            batch_sizes=self.batch_sizes,
-        )
-
-    def batch(self, batch_size: int):
-        if batch_size is None:
-            raise TypeError("batch_size must not be None")
-        return _FakeDataset(
-            self.data,
-            self.labels,
-            was_shuffled=self.was_shuffled,
-            batch_sizes=[*self.batch_sizes, batch_size],
-        )
+from tests._agent_fakes import FakeDataset
 
 
 class _TensorNode:
@@ -88,7 +40,7 @@ class _FakeModel:
         self.compiled = None
         self.fit_calls: list[dict] = []
         self.saved_paths: list[str] = []
-        self.evaluated_datasets: list[_FakeDataset] = []
+        self.evaluated_datasets: list[FakeDataset] = []
 
     def compile(self, **kwargs):
         self.compiled = kwargs
@@ -439,7 +391,7 @@ class SplitDataTest(unittest.TestCase):
         data = np.arange(n, dtype=np.int32).reshape(n, 1, 1)
         labels = np.arange(n, dtype=np.int32).reshape(n, 1) * 10
 
-        with mock.patch.object(agent_module, "_require_ml", return_value=(None, _FakeDataset)):
+        with mock.patch.object(agent_module, "_require_ml", return_value=(None, FakeDataset)):
             train_a, val_a, test_a = split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=7)
             train_b, val_b, test_b = split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=7)
             train_c, val_c, test_c = split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=99)
@@ -469,7 +421,7 @@ class SplitDataTest(unittest.TestCase):
     def test_handles_empty_dataset_and_validates_inputs(self):
         empty_x = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
         empty_y = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
-        with mock.patch.object(agent_module, "_require_ml", return_value=(None, _FakeDataset)):
+        with mock.patch.object(agent_module, "_require_ml", return_value=(None, FakeDataset)):
             train_ds, val_ds, test_ds = split_data(empty_x, empty_y, seed=0)
             self.assertEqual(len(train_ds.data), 0)
             self.assertEqual(len(val_ds.data), 0)
@@ -498,7 +450,7 @@ class TrainPipelineTest(unittest.TestCase):
             np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
             np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
 
-            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
                 buffer = io.StringIO()
                 with contextlib.redirect_stdout(buffer):
                     train(
@@ -535,7 +487,7 @@ class TrainPipelineTest(unittest.TestCase):
 
     def test_rejects_invalid_batch_size_or_empty_dataset(self):
         fake_keras, _ = _make_fake_keras()
-        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
             for bad_batch_size in (None, 0, -8, False):
                 with self.subTest(batch_size=bad_batch_size):
                     with self.assertRaises(ValueError):
@@ -550,7 +502,7 @@ class TrainPipelineTest(unittest.TestCase):
 class DiscardModelArchitectureTest(unittest.TestCase):
     def test_dropout_precedes_output_dense_and_softmax(self):
         fake_keras, _ = _make_fake_keras()
-        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
             model = create_discard_model()
 
         # Walk back from Softmax output to Flatten.
@@ -578,7 +530,7 @@ class DiscardModelArchitectureTest(unittest.TestCase):
             existing.write_text("checkpoint", encoding="utf-8")
             missing = Path(tmp_dir) / "missing.keras"
 
-            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
                 load_model(existing)
                 created = load_model(missing)
 
