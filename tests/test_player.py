@@ -116,7 +116,16 @@ class TestPlayer(TestCase):
     def test_can_closed_kong(self):
         player = Player(0)
         player.hand = Hand([Tile.D3, Tile.D3, Tile.D3, Tile.D3])
-        self.assertEqual((Tile.D3, Tile.D3, Tile.D3, Tile.D3), player.can_closed_kong().tiles)
+        result = player.can_closed_kong()
+        self.assertEqual([meld.tiles for meld in result], [(Tile.D3, Tile.D3, Tile.D3, Tile.D3)])
+
+        player.hand = Hand([Tile.D3, Tile.D3, Tile.D3, Tile.D3, Tile.C1, Tile.C1, Tile.C1, Tile.C1, Tile.B2])
+        multi_result = player.can_closed_kong()
+        self.assertEqual(
+            [meld.tiles for meld in multi_result],
+            [(Tile.C1, Tile.C1, Tile.C1, Tile.C1), (Tile.D3, Tile.D3, Tile.D3, Tile.D3)],
+        )
+
         player.hand = Hand([Tile.D3, Tile.D2, Tile.D3, Tile.D3])
         self.assertIsNone(player.can_closed_kong())
 

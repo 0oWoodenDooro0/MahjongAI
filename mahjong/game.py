@@ -35,6 +35,21 @@ class Game:
             self.over = True
         return draw_tile
 
+    def draw_replacement(self) -> Optional[Tile]:
+        draw_tile = self.board.draw_replacement()
+        if draw_tile is None:
+            self.over = True
+        return draw_tile
+
+    def _complete_kong_draw(self, player: Player) -> None:
+        draw_tile = self.draw_replacement()
+        self.state["draw"] = draw_tile
+        if draw_tile is None:
+            self.next_step = []
+            return
+        player.draw(draw_tile)
+        self.next_step = self.check_draw_next_step()
+
     def get_discard_tile(self) -> Tile:
         return self.board.get_last_discard_tile()
 
@@ -75,8 +90,9 @@ class Game:
         if add_kong_tile_list := player.can_add_kong():
             for add_kong_tile in add_kong_tile_list:
                 next_step.append({"kong": {"player": player.turn, "tile": add_kong_tile, "type": Action.ADDKONG}})
-        if closed_kong_tiles := player.can_closed_kong():
-            next_step.append({"kong": {"player": player.turn, "tile": closed_kong_tiles, "type": Action.CLOSEDKONG}})
+        if closed_kong_tiles_list := player.can_closed_kong():
+            for closed_kong_tiles in closed_kong_tiles_list:
+                next_step.append({"kong": {"player": player.turn, "tile": closed_kong_tiles, "type": Action.CLOSEDKONG}})
         next_step.append({"discard": {"player": player.turn, "tile": None, "type": Action.DISCARD}})
         return next_step
 
@@ -124,24 +140,23 @@ class Game:
                 else:
                     self.turn = player.turn
                     player.kong(next_action["tile"], self.get_discard_tile())
-                    player.draw(self.board.wall.pop(0))
-                    self.next_step = [{"discard": {"player": self.turn, "tile": None, "type": Action.DISCARD}}]
+                    self._complete_kong_draw(player)
                     self.state["move_count"] += 1
             case Action.CLOSEDKONG:
                 if action == 0 and self.next_step:
                     self.next_step.pop(0)
                 else:
+                    self.turn = player.turn
                     player.closed_kong(next_action["tile"])
-                    player.draw(self.board.wall.pop(0))
-                    self.next_step = [{"discard": {"player": self.turn, "tile": None, "type": Action.DISCARD}}]
+                    self._complete_kong_draw(player)
                     self.state["move_count"] += 1
             case Action.ADDKONG:
                 if action == 0 and self.next_step:
                     self.next_step.pop(0)
                 else:
+                    self.turn = player.turn
                     player.add_kong(next_action["tile"])
-                    player.draw(self.board.wall.pop(0))
-                    self.next_step = [{"discard": {"player": self.turn, "tile": None, "type": Action.DISCARD}}]
+                    self._complete_kong_draw(player)
                     self.state["move_count"] += 1
             case Action.WIN:
                 if action == 0 and self.next_step:

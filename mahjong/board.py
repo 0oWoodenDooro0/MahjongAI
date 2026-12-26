@@ -19,6 +19,11 @@ class Board:
             return None
         return self.wall.pop()
 
+    def draw_replacement(self) -> Optional[Tile]:
+        if len(self.wall) <= 16:
+            return None
+        return self.wall.pop(0)
+
     def discard_to_river(self, tile: Tile):
         self.river.append(tile)
 

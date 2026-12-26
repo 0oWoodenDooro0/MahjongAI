@@ -86,11 +86,14 @@ class Player:
             return QuadrupletMeld((discard_tile, discard_tile, discard_tile, discard_tile))
         return None
 
-    def can_closed_kong(self) -> Optional[QuadrupletMeld]:
+    def can_closed_kong(self) -> Optional[List[QuadrupletMeld]]:
+        kong_list = []
         for i in range(34):
             kong_tile = Tile(i)
             if self.hand.count(kong_tile) == 4:
-                return QuadrupletMeld((kong_tile, kong_tile, kong_tile, kong_tile))
+                kong_list.append(QuadrupletMeld((kong_tile, kong_tile, kong_tile, kong_tile)))
+        if kong_list:
+            return kong_list
         return None
 
     def can_add_kong(self) -> Optional[List[Tile]]:
