@@ -45,7 +45,7 @@ def create_discard_model():
     flatten = layers.Flatten()(conv2d_4)
     dropout = layers.Dropout(0.2)(flatten)
     dense = layers.Dense(mahjong_v0.NUM_TILE_ACTIONS)(dropout)
-    outputs = layers.Softmax()(dense)
+    outputs = layers.Softmax(dtype="float32")(dense)
     model = Model(inputs=inputs, outputs=outputs)
     return model
 
@@ -191,6 +191,7 @@ def train(
     seed: int | None = DEFAULT_SPLIT_SEED,
     test_rate: float = 0.2,
     validation_rate: float = 0.1,
+    fresh: bool = False,
 ):
     keras, _dataset = _require_ml()
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
@@ -205,6 +206,9 @@ def train(
         raise ValueError(
             f"Training dataset is empty (data_path={data_path}, labels_path={labels_path})"
         )
+
+    discard_input_data = np.asarray(discard_input_data, dtype=np.float32)
+    discard_output_data = np.asarray(discard_output_data, dtype=np.float32)
 
     train_discard_dataset, validation_discard_dataset, test_discard_dataset = split_data(
         discard_input_data,
@@ -222,13 +226,19 @@ def train(
     log_dir_path.mkdir(parents=True, exist_ok=True)
     tensorboard_callback = callbacks.TensorBoard(log_dir=str(log_dir_path))
 
-    model_target = Path(model_path)
-    discard_model = load_model(model_target)
+    model_target = _ensure_parent_dir(model_path)
+    discard_model = create_discard_model() if fresh else load_model(model_target)
     optimizer = optimizers.Adam(learning_rate=lr)
     discard_model.compile(
         optimizer=optimizer,
         loss=losses.CategoricalCrossentropy(),
         metrics=[metrics.CategoricalAccuracy()],
+    )
+    checkpoint_callback = callbacks.ModelCheckpoint(
+        filepath=str(model_target),
+        monitor="val_categorical_accuracy",
+        mode="max",
+        save_best_only=True,
     )
     early_stopping = callbacks.EarlyStopping(
         monitor="val_categorical_accuracy",
@@ -247,13 +257,13 @@ def train(
         train_discard_dataset,
         epochs=epochs,
         validation_data=validation_discard_dataset,
-        callbacks=[tensorboard_callback, early_stopping, reduce_lr],
+        callbacks=[tensorboard_callback, checkpoint_callback, early_stopping, reduce_lr],
     )
-    _ensure_parent_dir(model_target)
     discard_model.save(str(model_target))
     loss, accuracy = discard_model.evaluate(test_discard_dataset)
     print(f"{loss=}")
     print(f"{accuracy=}")
+    return loss, accuracy
 
 
 def split_data(
@@ -331,6 +341,13 @@ def _build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--epochs", type=int, default=1)
     train_parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     train_parser.add_argument("--seed", type=int, default=DEFAULT_SPLIT_SEED)
+    train_parser.add_argument("--test-rate", type=float, default=0.2)
+    train_parser.add_argument("--validation-rate", type=float, default=0.1)
+    train_parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Train a newly initialized model instead of resuming from an existing --model-path.",
+    )
 
     eval_parser = subparsers.add_parser("eval", help="Evaluate an agent over multiple episodes.")
     eval_parser.add_argument("--agent", choices=("algorithm", "random", "model"), default="algorithm")
@@ -370,6 +387,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_path=args.model_path,
             log_dir=args.log_dir,
             seed=args.seed,
+            test_rate=args.test_rate,
+            validation_rate=args.validation_rate,
+            fresh=args.fresh,
         )
         return 0
     if args.command == "eval":

@@ -1,0 +1,543 @@
+"""Google Colab CLI (``google-colab-cli``) GPU training launcher for MahjongAI.
+
+Provisions a Colab runtime with automatic GPU downgrade (default ``L4 -> T4``),
+uploads the local repository source archive, runs ``agent.train_pipeline`` on
+the remote GPU, downloads the trained ``discard_model.keras``, and stops the
+remote VM on exit.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+from datetime import datetime
+import math
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+from agent.agent import DEFAULT_DATA_DIR, DEFAULT_SPLIT_SEED
+from agent.train_pipeline import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_EPISODES,
+    DEFAULT_EPOCHS,
+    DEFAULT_EVAL_EPISODES,
+    DEFAULT_LR,
+)
+
+DEFAULT_GPU = "L4"
+SUPPORTED_ACCELERATORS = ("H100", "A100", "L4", "G4", "T4", "CPU")
+GPU_DOWNGRADE_LADDER = ("H100", "A100", "L4", "T4")
+
+_AUTH_ERROR_PATTERN = re.compile(
+    r"\b(?:http\s+40[13]|status(?:\s+code)?\s*[:=]?\s*40[13]|"
+    r"unauthorized|forbidden|authentication|credentials|oauth|invalid_grant)\b",
+    re.IGNORECASE,
+)
+
+_REMOTE_SETUP_SCRIPT = """\
+import importlib.util
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+repo_dir = Path("/content/MahjongAI")
+if repo_dir.exists():
+    shutil.rmtree(repo_dir)
+repo_dir.mkdir(parents=True, exist_ok=True)
+
+with tarfile.open("/content/mahjongai.tar.gz", "r:gz") as tar:
+    if sys.version_info >= (3, 12):
+        tar.extractall(repo_dir, filter="data")
+    else:
+        tar.extractall(repo_dir)
+
+def run(cmd, cwd=None):
+    print("$", " ".join(str(c) for c in cmd), flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+run([sys.executable, "-m", "pip", "install", "-q", "pettingzoo~=1.24.3", "gymnasium~=1.0.0"])
+if any(importlib.util.find_spec(pkg) is None for pkg in ("tensorflow", "keras")):
+    run([sys.executable, "-m", "pip", "install", "-q", "keras~=3.7.0", "tensorflow>=2.18.0"])
+run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(repo_dir)])
+
+# Check environment in a subprocess so the parent kernel never initializes CUDA memory.
+run(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import agent, env, keras, mahjong, tensorflow as tf; "
+            "print(f'[colab-vm] MahjongAI ready (obs={env.mahjong_v0.OBSERVATION_SHAPE})'); "
+            "print(f'[colab-vm] TensorFlow={tf.__version__}, Keras={keras.__version__}, "
+            "GPUs={tf.config.list_physical_devices(\"GPU\")}')"
+        ),
+    ],
+    cwd=repo_dir,
+)
+"""
+
+_REMOTE_TRAIN_SCRIPT = """\
+import os
+import subprocess
+import sys
+
+cmd = [
+    sys.executable,
+    "-u",
+    "-m",
+    "agent.train_pipeline",
+    "--output-dir",
+    "/content/output",
+    "--agent",
+    os.environ["MAHJONG_AGENT"],
+    "--episodes",
+    os.environ["MAHJONG_EPISODES"],
+    "--epochs",
+    os.environ["MAHJONG_EPOCHS"],
+    "--batch-size",
+    os.environ["MAHJONG_BATCH_SIZE"],
+    "--lr",
+    os.environ["MAHJONG_LR"],
+    "--eval-episodes",
+    os.environ["MAHJONG_EVAL_EPISODES"],
+    "--seed",
+    os.environ["MAHJONG_SEED"],
+]
+if os.environ.get("MAHJONG_MIXED_PRECISION") == "1":
+    cmd.append("--mixed-precision")
+
+print("$", " ".join(cmd), flush=True)
+env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+proc = subprocess.Popen(
+    cmd,
+    cwd="/content/MahjongAI",
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
+)
+assert proc.stdout is not None
+for line in proc.stdout:
+    print(line, end="", flush=True)
+rc = proc.wait()
+if rc != 0:
+    raise SystemExit(rc)
+"""
+
+
+def _normalize_accelerator(name: str) -> str:
+    normalized = name.strip().upper()
+    if normalized not in SUPPORTED_ACCELERATORS:
+        raise ValueError(
+            f"Unsupported accelerator {name!r}. Expected one of {', '.join(SUPPORTED_ACCELERATORS)}."
+        )
+    return normalized
+
+
+def resolve_gpu_chain(
+    gpu: str = DEFAULT_GPU,
+    *,
+    allow_fallback: bool = True,
+    custom_fallbacks: Sequence[str] | None = None,
+) -> list[str]:
+    """Build the ordered accelerator preference chain for Colab provisioning."""
+    primary = _normalize_accelerator(gpu)
+
+    if custom_fallbacks is not None:
+        chain = [primary]
+        for candidate in custom_fallbacks:
+            normalized = _normalize_accelerator(candidate)
+            if normalized not in chain:
+                chain.append(normalized)
+        return chain
+
+    if not allow_fallback or primary == "CPU":
+        return [primary]
+
+    if primary in GPU_DOWNGRADE_LADDER:
+        start = GPU_DOWNGRADE_LADDER.index(primary)
+        return list(GPU_DOWNGRADE_LADDER[start:])
+
+    # Non-ladder GPU (e.g. G4) downgrades to T4.
+    return [primary, "T4"]
+
+
+def _is_auth_failure(output: str) -> bool:
+    return _AUTH_ERROR_PATTERN.search(output) is not None
+
+
+def provision_session(
+    *,
+    colab_prefix: Sequence[str],
+    session: str,
+    gpu_chain: Sequence[str],
+) -> str:
+    """Provision a Colab session, downgrading through ``gpu_chain`` on allocation failures."""
+    if not gpu_chain:
+        raise ValueError("gpu_chain must contain at least one accelerator")
+
+    attempts: list[str] = []
+    for idx, accelerator in enumerate(gpu_chain):
+        cmd = [*colab_prefix, "new", "-s", session]
+        if accelerator != "CPU":
+            cmd.extend(["--gpu", accelerator])
+        print(
+            f"[train-colab] Provisioning Colab session '{session}' (accelerator: {accelerator})...",
+            flush=True,
+        )
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if result.stdout:
+            print(result.stdout, end="", flush=True)
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr, flush=True)
+
+        if result.returncode == 0:
+            print(f"[train-colab] Allocated Colab session '{session}' on {accelerator}.", flush=True)
+            return accelerator
+
+        combined = f"{result.stdout}\n{result.stderr}".strip()
+        attempts.append(f"{accelerator}: {combined or f'exit code {result.returncode}'}")
+        if _is_auth_failure(combined):
+            raise RuntimeError(
+                f"Colab authentication failed while allocating {accelerator}: {combined}"
+            )
+        if idx + 1 < len(gpu_chain):
+            next_accel = gpu_chain[idx + 1]
+            print(
+                f"[train-colab] Failed to allocate {accelerator}; downgrading to {next_accel}...",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    summary = "; ".join(attempts)
+    raise RuntimeError(
+        f"Failed to provision Colab session '{session}' across accelerators "
+        f"{', '.join(gpu_chain)}: {summary}"
+    )
+
+
+def _find_repo_root() -> Path:
+    root = Path(__file__).resolve().parent.parent
+    required = ("pyproject.toml", "mahjong", "env", "agent")
+    if all((root / item).exists() for item in required):
+        return root
+    cwd = Path.cwd()
+    if all((cwd / item).exists() for item in required):
+        return cwd
+    raise FileNotFoundError(
+        "Could not locate MahjongAI repository root (expected pyproject.toml, mahjong/, env/, agent/)."
+    )
+
+
+def _package_repo(repo_root: Path, tarball_path: Path) -> None:
+    def _filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        parts = Path(tarinfo.name).parts
+        if "__pycache__" in parts or tarinfo.name.endswith(".pyc"):
+            return None
+        return tarinfo
+
+    include_items = ["pyproject.toml", "README.md", "mahjong", "env", "agent"]
+    if (repo_root / "scripts" / "train.py").exists():
+        include_items.append("scripts/train.py")
+
+    with tarfile.open(tarball_path, "w:gz") as tar:
+        for rel in include_items:
+            src = repo_root / rel
+            if src.exists():
+                tar.add(src, arcname=rel, filter=_filter)
+
+
+def _run_checked(cmd: Sequence[str], *, input_text: str | None = None, step_label: str) -> None:
+    result = subprocess.run(cmd, input=input_text, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"{step_label} failed with exit code {result.returncode}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Provision a Google Colab GPU VM via `colab` CLI (with automatic GPU downgrade), "
+            "upload the local MahjongAI code, train the discard model, download artifacts, and stop the VM."
+        )
+    )
+    parser.add_argument(
+        "--gpu",
+        default=DEFAULT_GPU,
+        help=(
+            f"Preferred accelerator ({', '.join(SUPPORTED_ACCELERATORS)}; default: {DEFAULT_GPU}). "
+            "Automatically downgrades along H100 -> A100 -> L4 -> T4 if unavailable unless --no-gpu-fallback is set."
+        ),
+    )
+    parser.add_argument(
+        "--gpu-fallbacks",
+        default=None,
+        help="Optional comma-separated fallback accelerators to try after --gpu (e.g. 'T4,CPU').",
+    )
+    parser.add_argument(
+        "--no-gpu-fallback",
+        action="store_true",
+        help="Fail immediately if --gpu cannot be allocated instead of downgrading.",
+    )
+    parser.add_argument(
+        "--session",
+        default=None,
+        help="Colab session name (default: mahjong-train-<timestamp>).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help="Local directory to save downloaded model/data (default: data).",
+    )
+    parser.add_argument(
+        "--agent",
+        choices=("algorithm", "random"),
+        default="algorithm",
+        help="Teacher policy for dataset generation (default: algorithm).",
+    )
+    parser.add_argument(
+        "--episodes",
+        type=int,
+        default=DEFAULT_EPISODES,
+        help=f"Self-play episodes to generate (default: {DEFAULT_EPISODES}).",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=DEFAULT_EPOCHS,
+        help=f"Maximum training epochs (default: {DEFAULT_EPOCHS}).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=f"Mini-batch size (default: {DEFAULT_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=DEFAULT_LR,
+        help=f"Initial Adam learning rate (default: {DEFAULT_LR}).",
+    )
+    parser.add_argument(
+        "--eval-episodes",
+        type=int,
+        default=DEFAULT_EVAL_EPISODES,
+        help=f"Post-training evaluation episodes (0 to skip; default: {DEFAULT_EVAL_EPISODES}).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SPLIT_SEED,
+        help=f"Base random seed (default: {DEFAULT_SPLIT_SEED}).",
+    )
+    parser.add_argument(
+        "--no-mixed-precision",
+        action="store_true",
+        help="Disable --mixed-precision on GPU.",
+    )
+    parser.add_argument(
+        "--download-data",
+        action="store_true",
+        help="Also download discard_data.npy and discard_labels.npy.",
+    )
+    parser.add_argument(
+        "--keep-session",
+        action="store_true",
+        help="Keep the Colab VM running after completion.",
+    )
+    parser.add_argument(
+        "--auth",
+        choices=("oauth2", "adc"),
+        default=None,
+        help="Auth strategy passed to `colab --auth`.",
+    )
+    return parser
+
+
+def _validate_args(args: argparse.Namespace) -> list[str]:
+    if args.episodes <= 0:
+        raise ValueError(f"--episodes must be > 0, got {args.episodes}")
+    if args.epochs <= 0:
+        raise ValueError(f"--epochs must be > 0, got {args.epochs}")
+    if args.batch_size <= 0:
+        raise ValueError(f"--batch-size must be > 0, got {args.batch_size}")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        raise ValueError(f"--lr must be finite and > 0, got {args.lr}")
+    if args.eval_episodes < 0:
+        raise ValueError(f"--eval-episodes must be >= 0, got {args.eval_episodes}")
+
+    custom_fallbacks: list[str] | None = None
+    if args.gpu_fallbacks is not None:
+        custom_fallbacks = [item for item in args.gpu_fallbacks.split(",") if item.strip()]
+    return resolve_gpu_chain(
+        args.gpu,
+        allow_fallback=not args.no_gpu_fallback,
+        custom_fallbacks=custom_fallbacks,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    gpu_chain = _validate_args(args)
+
+    if shutil.which("colab") is None:
+        raise RuntimeError(
+            "'colab' CLI not found on PATH. Install it with: uv tool install google-colab-cli"
+        )
+
+    repo_root = _find_repo_root()
+    session = args.session or f"mahjong-train-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    local_out = args.output_dir.resolve()
+
+    colab_prefix = ["colab"]
+    if args.auth is not None:
+        colab_prefix.extend(["--auth", args.auth])
+
+    session_created = False
+
+    def _handle_signal(signum, _frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tarball = Path(tmp_dir) / "mahjongai.tar.gz"
+            print(f"[train-colab] Packaging local repository -> {tarball}", flush=True)
+            _package_repo(repo_root, tarball)
+
+            allocated_accel = provision_session(
+                colab_prefix=colab_prefix,
+                session=session,
+                gpu_chain=gpu_chain,
+            )
+            session_created = True
+
+            print("[train-colab] Uploading source archive to /content/mahjongai.tar.gz...", flush=True)
+            _run_checked(
+                [*colab_prefix, "upload", "-s", session, str(tarball), "/content/mahjongai.tar.gz"],
+                step_label="Upload source archive",
+            )
+
+            print("[train-colab] Extracting code and installing core dependencies on Colab VM...", flush=True)
+            _run_checked(
+                [*colab_prefix, "exec", "-s", session, "--timeout", "0"],
+                input_text=_REMOTE_SETUP_SCRIPT,
+                step_label="Remote environment setup",
+            )
+
+            use_mixed_precision = "0" if (args.no_mixed_precision or allocated_accel == "CPU") else "1"
+            print(
+                f"[train-colab] Running MahjongAI training on Colab ({allocated_accel})...",
+                flush=True,
+            )
+            _run_checked(
+                [
+                    *colab_prefix,
+                    "exec",
+                    "-s",
+                    session,
+                    "--timeout",
+                    "0",
+                    "--env",
+                    f"MAHJONG_AGENT={args.agent}",
+                    "--env",
+                    f"MAHJONG_EPISODES={args.episodes}",
+                    "--env",
+                    f"MAHJONG_EPOCHS={args.epochs}",
+                    "--env",
+                    f"MAHJONG_BATCH_SIZE={args.batch_size}",
+                    "--env",
+                    f"MAHJONG_LR={args.lr}",
+                    "--env",
+                    f"MAHJONG_EVAL_EPISODES={args.eval_episodes}",
+                    "--env",
+                    f"MAHJONG_SEED={args.seed}",
+                    "--env",
+                    f"MAHJONG_MIXED_PRECISION={use_mixed_precision}",
+                ],
+                input_text=_REMOTE_TRAIN_SCRIPT,
+                step_label="Remote training",
+            )
+
+            local_out.mkdir(parents=True, exist_ok=True)
+            local_model = local_out / "discard_model.keras"
+            print(f"[train-colab] Downloading trained model -> {local_model}", flush=True)
+            _run_checked(
+                [
+                    *colab_prefix,
+                    "download",
+                    "-s",
+                    session,
+                    "/content/output/discard_model.keras",
+                    str(local_model),
+                ],
+                step_label="Download trained model",
+            )
+
+            if args.download_data:
+                print(f"[train-colab] Downloading generated dataset -> {local_out}/", flush=True)
+                for filename in ("discard_data.npy", "discard_labels.npy"):
+                    _run_checked(
+                        [
+                            *colab_prefix,
+                            "download",
+                            "-s",
+                            session,
+                            f"/content/output/{filename}",
+                            str(local_out / filename),
+                        ],
+                        step_label=f"Download {filename}",
+                    )
+
+            print(f"[train-colab] Done! Trained model saved to: {local_model}", flush=True)
+            return 0
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if session_created and not args.keep_session:
+            print(f"[train-colab] Stopping Colab session '{session}'...", flush=True)
+            stop_result = subprocess.run(
+                [*colab_prefix, "stop", "-s", session],
+                check=False,
+            )
+            if stop_result.returncode != 0:
+                print(
+                    f"[train-colab] Warning: failed to stop session '{session}'; "
+                    f"run 'colab sessions' / 'colab stop -s {session}'.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif session_created:
+            print(
+                f"[train-colab] Keeping Colab session '{session}' alive (--keep-session). "
+                f"Stop it later with: colab stop -s {session}",
+                flush=True,
+            )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

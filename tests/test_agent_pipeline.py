@@ -67,6 +67,7 @@ class _FakeModel:
 def _make_fake_keras():
     loaded_paths: list[str] = []
     tensorboard_log_dirs: list[str] = []
+    checkpoint_configs: list[dict] = []
     created_models: list[_FakeModel] = []
 
     def _layer_factory(op_name: str):
@@ -119,6 +120,11 @@ def _make_fake_keras():
         def ReduceLROnPlateau(**kwargs):
             return ("ReduceLROnPlateau", kwargs)
 
+        @staticmethod
+        def ModelCheckpoint(**kwargs):
+            checkpoint_configs.append(kwargs)
+            return ("ModelCheckpoint", kwargs)
+
     class _Optimizers:
         @staticmethod
         def Adam(**kwargs):
@@ -155,6 +161,7 @@ def _make_fake_keras():
     return fake_keras, {
         "loaded_paths": loaded_paths,
         "tensorboard_log_dirs": tensorboard_log_dirs,
+        "checkpoint_configs": checkpoint_configs,
         "created_models": created_models,
     }
 
@@ -453,19 +460,24 @@ class TrainPipelineTest(unittest.TestCase):
             with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
                 buffer = io.StringIO()
                 with contextlib.redirect_stdout(buffer):
-                    train(
+                    metrics_result = train(
                         data_path=data_path,
                         labels_path=labels_path,
                         model_path=model_path,
                         log_dir=log_dir,
                     )
 
+            self.assertEqual(metrics_result, (0.25, 0.75))
             output = buffer.getvalue()
             self.assertIn("loss=0.25", output)
             self.assertIn("accuracy=0.75", output)
 
             self.assertTrue(log_dir.is_dir())
             self.assertEqual(tracker["tensorboard_log_dirs"], [str(log_dir)])
+            self.assertEqual(len(tracker["checkpoint_configs"]), 1)
+            self.assertEqual(tracker["checkpoint_configs"][0]["filepath"], str(model_path))
+            self.assertEqual(tracker["checkpoint_configs"][0]["monitor"], "val_categorical_accuracy")
+            self.assertTrue(tracker["checkpoint_configs"][0]["save_best_only"])
             self.assertTrue(model_path.exists())
             self.assertEqual(tracker["loaded_paths"], [])
             self.assertEqual(len(tracker["created_models"]), 1)
@@ -478,12 +490,64 @@ class TrainPipelineTest(unittest.TestCase):
             val_ds = fit_call["validation_data"]
             test_ds = model.evaluated_datasets[0]
 
+            self.assertEqual(train_ds.data.dtype, np.float32)
+            self.assertEqual(train_ds.labels.dtype, np.float32)
             self.assertEqual(train_ds.batch_sizes, [32])
             self.assertEqual(val_ds.batch_sizes, [32])
             self.assertEqual(test_ds.batch_sizes, [32])
             self.assertTrue(train_ds.was_shuffled)
             self.assertFalse(val_ds.was_shuffled)
             self.assertFalse(test_ds.was_shuffled)
+
+    def test_fresh_true_creates_new_model_instead_of_loading_existing_checkpoint(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            model_path = root / "existing.keras"
+            model_path.write_text("stale-old-checkpoint", encoding="utf-8")
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        fresh=True,
+                    )
+
+            self.assertEqual(tracker["loaded_paths"], [])
+            self.assertEqual(len(tracker["created_models"]), 1)
+            self.assertIsNotNone(tracker["created_models"][0].outputs)
+
+    def test_cli_train_passes_fresh_and_split_rates(self):
+        with mock.patch.object(agent_module, "train") as mock_train:
+            rc = agent_module.main(
+                [
+                    "train",
+                    "--fresh",
+                    "--epochs",
+                    "5",
+                    "--batch-size",
+                    "64",
+                    "--test-rate",
+                    "0.15",
+                    "--validation-rate",
+                    "0.15",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        mock_train.assert_called_once()
+        kwargs = mock_train.call_args.kwargs
+        self.assertTrue(kwargs["fresh"])
+        self.assertEqual(kwargs["epochs"], 5)
+        self.assertEqual(kwargs["batch_size"], 64)
+        self.assertAlmostEqual(kwargs["test_rate"], 0.15)
+        self.assertAlmostEqual(kwargs["validation_rate"], 0.15)
 
     def test_rejects_invalid_batch_size_or_empty_dataset(self):
         fake_keras, _ = _make_fake_keras()
@@ -508,6 +572,7 @@ class DiscardModelArchitectureTest(unittest.TestCase):
         # Walk back from Softmax output to Flatten.
         softmax_node = model.outputs
         self.assertEqual(softmax_node.op, "Softmax")
+        self.assertEqual(softmax_node.kwargs.get("dtype"), "float32")
 
         dense_node = softmax_node.parents[0]
         self.assertEqual(dense_node.op, "Dense")
