@@ -1,9 +1,69 @@
-from typing import List
-from collections import Counter
+from functools import lru_cache
+from typing import Iterable, List, Tuple
 
 import numpy as np
 
 from .tile import Tile
+
+
+def _prune_pareto(pairs: Iterable[Tuple[int, int]]) -> Tuple[Tuple[int, int], ...]:
+    best_by_melds: dict[int, int] = {}
+    for melds, taatsu in pairs:
+        if melds not in best_by_melds or taatsu > best_by_melds[melds]:
+            best_by_melds[melds] = taatsu
+
+    # Score = melds + min(melds + taatsu, 5), which is monotone in (melds, melds + taatsu).
+    # Iterating melds descending keeps only pairs that strictly increase (melds + taatsu).
+    pruned: list[Tuple[int, int]] = []
+    max_blocks = -1
+    for melds in sorted(best_by_melds, reverse=True):
+        taatsu = best_by_melds[melds]
+        blocks = melds + taatsu
+        if blocks > max_blocks:
+            pruned.append((melds, taatsu))
+            max_blocks = blocks
+    return tuple(pruned)
+
+
+@lru_cache(maxsize=65536)
+def _suit_blocks(counts: Tuple[int, ...]) -> Tuple[Tuple[int, int], ...]:
+    idx = 0
+    n = len(counts)
+    while idx < n and counts[idx] == 0:
+        idx += 1
+    if idx == n:
+        return ((0, 0),)
+    if idx > 0:
+        return _suit_blocks(counts[idx:])
+
+    c0 = counts[0]
+    results: list[Tuple[int, int]] = []
+
+    if c0 >= 3:
+        for melds, taatsu in _suit_blocks((c0 - 3,) + counts[1:]):
+            results.append((melds + 1, taatsu))
+    if n >= 3 and counts[1] >= 1 and counts[2] >= 1:
+        for melds, taatsu in _suit_blocks((c0 - 1, counts[1] - 1, counts[2] - 1) + counts[3:]):
+            results.append((melds + 1, taatsu))
+    if c0 >= 2:
+        for melds, taatsu in _suit_blocks((c0 - 2,) + counts[1:]):
+            results.append((melds, taatsu + 1))
+    if n >= 2 and counts[1] >= 1:
+        for melds, taatsu in _suit_blocks((c0 - 1, counts[1] - 1) + counts[2:]):
+            results.append((melds, taatsu + 1))
+    if n >= 3 and counts[2] >= 1:
+        for melds, taatsu in _suit_blocks((c0 - 1, counts[1], counts[2] - 1) + counts[3:]):
+            results.append((melds, taatsu + 1))
+
+    # Leave all remaining copies of counts[0] isolated (unused).
+    results.extend(_suit_blocks(counts[1:]))
+    return _prune_pareto(results)
+
+
+def _combine_blocks(
+    left: Tuple[Tuple[int, int], ...], right: Tuple[Tuple[int, int], ...]
+) -> Tuple[Tuple[int, int], ...]:
+    return _prune_pareto((m1 + m2, t1 + t2) for m1, t1 in left for m2, t2 in right)
 
 
 class Hand:
@@ -33,59 +93,64 @@ class Hand:
         return np.asarray(observation, dtype=np.int8)
 
     def check_listen_count(self) -> int:
-        def _count_combos_and_partners(tiles: List[Tile]) -> List[int]:
-            if len(tiles) == 0:
-                return [0, 0]
+        counts = [0] * 34
+        for tile in self.tiles:
+            counts[int(tile)] += 1
 
-            result: List[int]  # return (面子，搭子)
-            min_tile = min(tiles)
-            sub_tiles = tiles.copy()
+        declared_melds = max(0, 5 - len(self.tiles) // 3)
+        suits = (tuple(counts[0:9]), tuple(counts[9:18]), tuple(counts[18:27]))
+        honors = counts[27:34]
 
-            if tiles.count(min_tile) >= 3:
-                for _ in range(3):
-                    sub_tiles.remove(min_tile)
-                result = _count_combos_and_partners(sub_tiles)
-                result[0] += 1
-                return result
+        suit_patterns = tuple(_suit_blocks(suit) for suit in suits)
+        honor_melds = sum(1 for c in honors if c >= 3)
+        honor_taatsu = sum(1 for c in honors if c == 2)
 
-            if ((next := min_tile.next_seq_tile(1)) not in tiles) or (
-                    min_tile.next_seq_tile(2) not in tiles
-            ):
-                sub_tiles.remove(min_tile)
-                if tiles.count(min_tile) == 2:
-                    sub_tiles.remove(min_tile)
-                elif next in tiles:
-                    sub_tiles.remove(next)
-                elif (next_2 := min_tile.next_seq_tile(2)) in tiles:
-                    sub_tiles.remove(next_2)
-                else:
-                    return _count_combos_and_partners(sub_tiles)
-                result = _count_combos_and_partners(sub_tiles)
-                result[1] += 1
-                return result
+        def _evaluate(
+            combined: Tuple[Tuple[int, int], ...],
+            extra_melds: int,
+            extra_taatsu: int,
+            has_head: int,
+        ) -> int:
+            best = 10
+            for melds, taatsu in combined:
+                total_melds = min(5, declared_melds + extra_melds + melds)
+                total_taatsu = extra_taatsu + taatsu
+                shanten = 10 - (total_melds + min(total_melds + total_taatsu, 5)) - has_head
+                if shanten < best:
+                    best = shanten
+            return best
 
-            sub_tiles.remove(min_tile)
-            sub_tiles.remove(min_tile.next_seq_tile(1))
-            sub_tiles.remove(min_tile.next_seq_tile(2))
-            result = _count_combos_and_partners(sub_tiles)
-            result[0] += 1
-            return result
+        base_combined = _combine_blocks(_combine_blocks(suit_patterns[0], suit_patterns[1]), suit_patterns[2])
+        best_shanten = _evaluate(base_combined, honor_melds, honor_taatsu, has_head=0)
 
-        # ---------------------------------------------------------
-        # reference from https://www.bilibili.com/opus/563332111030452322
+        for suit_idx, suit in enumerate(suits):
+            other_combined = _combine_blocks(
+                suit_patterns[(suit_idx + 1) % 3],
+                suit_patterns[(suit_idx + 2) % 3],
+            )
+            for tile_idx, count in enumerate(suit):
+                if count >= 2:
+                    reduced_suit = suit[:tile_idx] + (count - 2,) + suit[tile_idx + 1:]
+                    combined = _combine_blocks(_suit_blocks(reduced_suit), other_combined)
+                    candidate = _evaluate(combined, honor_melds, honor_taatsu, has_head=1)
+                    if candidate < best_shanten:
+                        best_shanten = candidate
 
-        pairs: List = [i for i, c in Counter(self.tiles).items() if c >= 2]
-        has_pair: bool = len(pairs) > 0
+        for count in honors:
+            if count >= 2:
+                reduced_count = count - 2
+                delta_melds = (1 if reduced_count >= 3 else 0) - (1 if count >= 3 else 0)
+                delta_taatsu = (1 if reduced_count == 2 else 0) - (1 if count == 2 else 0)
+                candidate = _evaluate(
+                    base_combined,
+                    honor_melds + delta_melds,
+                    honor_taatsu + delta_taatsu,
+                    has_head=1,
+                )
+                if candidate < best_shanten:
+                    best_shanten = candidate
 
-        result: List[int] = _count_combos_and_partners(self.tiles)
-        combos: int = result[0]
-        partners: int = result[1]
-        combos += (16 - len(self.tiles)) // 3
-
-        if combos + partners <= 6:
-            return 10 - 2 * combos - partners
-        else:
-            return 5 - combos - has_pair
+        return best_shanten
 
     @property
     def listen_count(self) -> int:
