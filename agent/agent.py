@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import os
 from pathlib import Path
 from typing import Any, Dict, Sequence, SupportsIndex
@@ -98,6 +99,44 @@ def load_np_data(path: str | os.PathLike[str], shape: SupportsIndex | Sequence[S
     return np.empty(shape=shape)
 
 
+@dataclasses.dataclass
+class _EpisodeSummary:
+    win_times: int = 0
+    win_steps: list = dataclasses.field(default_factory=list)
+    none_win_steps: list = dataclasses.field(default_factory=list)
+
+
+def _run_episodes(
+    agent: Agent,
+    times: int,
+    seed: int | None = None,
+    on_episode=None,
+) -> _EpisodeSummary:
+    """Run `times` episodes, tracking win counts and per-episode move counts.
+
+    `on_episode` receives each episode's state before win accounting and may
+    raise to abort the run, e.g. to validate discard data.
+    """
+    summary = _EpisodeSummary()
+    for episode_idx in range(times):
+        episode_seed = None if seed is None else seed + episode_idx
+        state = run_in_agent(agent, seed=episode_seed)
+        if on_episode is not None:
+            on_episode(state)
+        if state["win"]:
+            summary.win_times += 1
+            summary.win_steps.append(state["move_count"])
+        else:
+            summary.none_win_steps.append(state["move_count"])
+    return summary
+
+
+def _print_episode_summary(summary: _EpisodeSummary):
+    print(f"win_times={summary.win_times}")
+    print(f"average(win_steps)={average(summary.win_steps)}")
+    print(f"average(none_win_steps)={average(summary.none_win_steps)}")
+
+
 def make_train_data(
     agent: Agent,
     data_path: str | os.PathLike[str] = DEFAULT_DATA_PATH,
@@ -105,28 +144,20 @@ def make_train_data(
     times: int = 1,
     seed: int | None = None,
 ):
-    win_times = 0
-    win_steps = []
-    none_win_steps = []
     discard_inputs: list[np.ndarray] = []
     discard_outputs: list[np.ndarray] = []
-    for episode_idx in range(times):
-        episode_seed = None if seed is None else seed + episode_idx
-        state = run_in_agent(agent, seed=episode_seed)
+
+    def _collect_discards(state):
         episode_inputs = state["discard_input"]
         episode_outputs = state["discard_output"]
         if len(episode_inputs) != len(episode_outputs):
             raise ValueError(
                 f"Episode discard inputs ({len(episode_inputs)}) and outputs ({len(episode_outputs)}) must have equal length"
             )
-        if len(episode_inputs) > 0:
-            discard_inputs.extend(episode_inputs)
-            discard_outputs.extend(episode_outputs)
-        if state["win"]:
-            win_times += 1
-            win_steps.append(state["move_count"])
-        else:
-            none_win_steps.append(state["move_count"])
+        discard_inputs.extend(episode_inputs)
+        discard_outputs.extend(episode_outputs)
+
+    summary = _run_episodes(agent, times, seed=seed, on_episode=_collect_discards)
 
     if discard_inputs:
         discard_data = np.asarray(discard_inputs)
@@ -140,27 +171,13 @@ def make_train_data(
     np.save(data_target, discard_data)
     np.save(labels_target, discard_labels)
 
-    print(f"{win_times=}")
-    print(f"{average(win_steps)=}")
-    print(f"{average(none_win_steps)=}")
+    _print_episode_summary(summary)
     print(f"{len(discard_data)=}")
 
 
 def run_agent_in_times(agent: Agent, times: int = 1000, seed: int | None = None):
-    win_times = 0
-    win_steps = []
-    none_win_steps = []
-    for episode_idx in range(times):
-        episode_seed = None if seed is None else seed + episode_idx
-        state = run_in_agent(agent, seed=episode_seed)
-        if state["win"]:
-            win_times += 1
-            win_steps.append(state["move_count"])
-        else:
-            none_win_steps.append(state["move_count"])
-    print(f"{win_times=}")
-    print(f"{average(win_steps)=}")
-    print(f"{average(none_win_steps)=}")
+    summary = _run_episodes(agent, times, seed=seed)
+    _print_episode_summary(summary)
 
 
 def train(
