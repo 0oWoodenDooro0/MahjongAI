@@ -1,5 +1,6 @@
 """Tests for agent.colab_train GPU fallback orchestration and project script entry points."""
 
+import ast
 import contextlib
 import io
 import subprocess
@@ -154,6 +155,73 @@ class ColabGpuFallbackTest(unittest.TestCase):
                     )
 
         self.assertEqual(stop_calls, [["colab", "stop", "-s", "mahjong-err-test"]])
+
+    def test_main_emits_valid_remote_python_scripts(self):
+        from agent import colab_train
+
+        exec_scripts: list[str] = []
+
+        def _fake_run(cmd, **kwargs):
+            if "exec" in cmd:
+                exec_scripts.append(kwargs["input"])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--session",
+                        "mahjong-syntax-test",
+                        "--output-dir",
+                        tmp_dir,
+                    ]
+                )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(exec_scripts), 2)
+        for idx, script in enumerate(exec_scripts):
+            with self.subTest(remote_script_index=idx):
+                ast.parse(script, feature_version=(3, 10))
+
+        # Execute the remote setup script with filesystem/subprocess side effects stubbed
+        # so any nested `python -c` verification snippet is also syntax-checked.
+        popen_cmds: list[list[str]] = []
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                popen_cmds.append([str(part) for part in cmd])
+                self.stdout = iter(())
+
+            def wait(self) -> int:
+                return 0
+
+        fake_tar = mock.MagicMock()
+        fake_tar.__enter__.return_value = fake_tar
+        fake_tar.__exit__.return_value = False
+
+        with (
+            mock.patch.object(Path, "exists", return_value=False),
+            mock.patch.object(Path, "mkdir"),
+            mock.patch("tarfile.open", return_value=fake_tar),
+            mock.patch("subprocess.Popen", side_effect=_FakePopen),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            exec(compile(exec_scripts[0], "<colab-setup>", "exec"), {})
+
+        inline_snippets = [
+            cmd[cmd.index("-c") + 1]
+            for cmd in popen_cmds
+            if "-c" in cmd and cmd.index("-c") + 1 < len(cmd)
+        ]
+        self.assertTrue(inline_snippets, "Expected setup script to run an inline python -c check")
+        for snippet in inline_snippets:
+            ast.parse(snippet, feature_version=(3, 10))
 
 
 class ProjectScriptsEntryPointTest(unittest.TestCase):
