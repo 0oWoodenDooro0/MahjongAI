@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "mahjongai"
 version = "0.1.0"
@@ -6,11 +10,18 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
   "gymnasium~=1.0.0",
-  "keras~=3.7.0",
   "numpy~=2.0.2",
   "pettingzoo~=1.24.3",
+]
+
+[project.optional-dependencies]
+ml = [
+  "keras~=3.7.0",
   "tensorflow>=2.18.0",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["mahjong", "env", "agent"]
 
 [dependency-groups]
 dev = [

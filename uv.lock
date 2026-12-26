@@ -286,12 +286,16 @@ wheels = [
 [[package]]
 name = "mahjongai"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "gymnasium" },
-    { name = "keras" },
     { name = "numpy" },
     { name = "pettingzoo" },
+]
+
+[package.optional-dependencies]
+ml = [
+    { name = "keras" },
     { name = "tensorflow" },
 ]
 
@@ -303,11 +307,12 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "gymnasium", specifier = "~=1.0.0" },
-    { name = "keras", specifier = "~=3.7.0" },
+    { name = "keras", marker = "extra == 'ml'", specifier = "~=3.7.0" },
     { name = "numpy", specifier = "~=2.0.2" },
     { name = "pettingzoo", specifier = "~=1.24.3" },
-    { name = "tensorflow", specifier = ">=2.18.0" },
+    { name = "tensorflow", marker = "extra == 'ml'", specifier = ">=2.18.0" },
 ]
+provides-extras = ["ml"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "ruff", specifier = ">=0.15.0" }]
