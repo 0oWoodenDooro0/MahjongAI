@@ -17,6 +17,7 @@ from agent import (
     create_discard_model,
     load_model,
     make_train_data,
+    run_agent_in_times,
     split_data,
     train,
 )
@@ -331,6 +332,105 @@ class MakeTrainDataTest(unittest.TestCase):
             np.testing.assert_array_equal(data[1], obs_b)
             np.testing.assert_array_equal(labels[0], lbl_a)
             np.testing.assert_array_equal(labels[1], lbl_b)
+
+    def test_seed_progresses_per_episode_and_none_seed_passes_none(self):
+        def _episode(win: bool, move_count: int) -> dict:
+            return {"win": win, "move_count": move_count, "discard_input": [], "discard_output": []}
+
+        states = [_episode(True, 1), _episode(False, 3), _episode(True, 7)]
+        recorded_seeds: list[int | None] = []
+
+        def _fake_run(_agent, render_mode=None, seed=None):
+            recorded_seeds.append(seed)
+            return states[len(recorded_seeds) - 1]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "out" / "data.npy"
+            labels_path = Path(tmp_dir) / "out" / "labels.npy"
+            with mock.patch.object(agent_module, "run_in_agent", side_effect=_fake_run):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=3, seed=5)
+            self.assertEqual(recorded_seeds, [5, 6, 7])
+
+            recorded_seeds.clear()
+            with mock.patch.object(agent_module, "run_in_agent", side_effect=_fake_run):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=2)
+            self.assertEqual(recorded_seeds, [None, None])
+
+    def test_zero_times_saves_empty_datasets_without_running_episodes(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "out" / "data.npy"
+            labels_path = Path(tmp_dir) / "out" / "labels.npy"
+            buffer = io.StringIO()
+            with mock.patch.object(agent_module, "run_in_agent", side_effect=AssertionError("episodes must not run")):
+                with contextlib.redirect_stdout(buffer):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=0)
+
+            output = buffer.getvalue()
+            self.assertIn("win_times=0", output)
+            self.assertIn("average(win_steps)=0", output)
+            self.assertIn("average(none_win_steps)=0", output)
+            self.assertIn("len(discard_data)=0", output)
+
+            data = np.load(data_path)
+            labels = np.load(labels_path)
+            self.assertEqual(data.shape, (0, *mahjong_v0.OBSERVATION_SHAPE))
+            self.assertEqual(labels.shape, (0, mahjong_v0.NUM_TILE_ACTIONS))
+
+    def test_raises_on_length_mismatch_before_saving_anything(self):
+        bad_state = {
+            "win": False,
+            "move_count": 1,
+            "discard_input": [np.zeros(mahjong_v0.OBSERVATION_SHAPE, dtype=np.int8)],
+            "discard_output": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "out" / "data.npy"
+            labels_path = Path(tmp_dir) / "out" / "labels.npy"
+            with mock.patch.object(agent_module, "run_in_agent", return_value=bad_state):
+                with self.assertRaises(ValueError):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=1)
+            self.assertFalse(data_path.exists())
+            self.assertFalse(labels_path.exists())
+
+    def test_summary_lines_match_run_agent_in_times(self):
+        base_states = [
+            {"win": True, "move_count": 2},
+            {"win": False, "move_count": 4},
+            {"win": True, "move_count": 6},
+        ]
+
+        def _fake_runner(with_discards):
+            def _fake_run(_agent, render_mode=None, seed=None):
+                idx = len(_fake_run.recorded)
+                _fake_run.recorded.append(idx)
+                state = dict(base_states[idx])
+                if with_discards:
+                    state["discard_input"] = []
+                    state["discard_output"] = []
+                return state
+
+            _fake_run.recorded = []
+            return _fake_run
+
+        eval_buffer = io.StringIO()
+        with mock.patch.object(agent_module, "run_in_agent", side_effect=_fake_runner(False)):
+            with contextlib.redirect_stdout(eval_buffer):
+                run_agent_in_times(RandomAgent(), times=3, seed=0)
+
+        make_buffer = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "data.npy"
+            labels_path = Path(tmp_dir) / "labels.npy"
+            with mock.patch.object(agent_module, "run_in_agent", side_effect=_fake_runner(True)):
+                with contextlib.redirect_stdout(make_buffer):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=3, seed=0)
+
+        eval_lines = eval_buffer.getvalue().splitlines()
+        make_lines = make_buffer.getvalue().splitlines()
+        self.assertEqual(make_lines[: len(eval_lines)], eval_lines)
+        self.assertEqual(len(eval_lines), 3)
 
 
 class SplitDataTest(unittest.TestCase):
