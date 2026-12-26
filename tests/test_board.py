@@ -1,11 +1,31 @@
+import random
 from unittest import TestCase
 
 import numpy as np
 
-from mahjong import Board, Tile
+from mahjong import Board, Game, Tile
 
 
 class TestBoard(TestCase):
+    def test_seeded_rng_is_deterministic_and_isolated_from_global_random(self):
+        random.seed(999)
+        board1 = Board(rng=random.Random(42))
+        random.seed(123)
+        board2 = Board(rng=random.Random(42))
+        board3 = Board(rng=random.Random(7))
+
+        self.assertEqual(board1.wall, board2.wall)
+        self.assertNotEqual(board1.wall, board3.wall)
+
+        game1 = Game(rng=random.Random(42))
+        game1.init_game()
+        game2 = Game(rng=random.Random(42))
+        game2.init_game()
+
+        self.assertEqual(game1.board.wall, game2.board.wall)
+        for p1, p2 in zip(game1.players, game2.players, strict=True):
+            self.assertEqual(p1.hand.tiles, p2.hand.tiles)
+
     def test_draw(self):
         board = Board()
         board.draw()

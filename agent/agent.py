@@ -5,8 +5,12 @@ import numpy as np
 from keras import Model, layers, optimizers, saving, losses, callbacks, metrics
 from tensorflow.data import Dataset
 
-from algorithmAgent import Agent, ModelAgent
+try:
+    from .algorithmAgent import Agent, ModelAgent
+except ImportError:
+    from algorithmAgent import Agent, ModelAgent
 from env import mahjong_v0
+from mahjong import Action
 
 SEED = 42
 GAMMA = 0.99
@@ -50,27 +54,28 @@ def load_model(path: str):
         return model
 
 
-def run_in_agent(_agent: Agent, render_mode=None) -> Dict[str, Any]:
-    env = mahjong_v0.parallel_env(render_mode)
-    observations, infos = env.reset()
+def run_in_agent(_agent: Agent, render_mode=None, seed=None) -> Dict[str, Any]:
+    env = mahjong_v0.env(render_mode=render_mode)
+    env.reset(seed=seed)
     discard_input = []
     discard_output = []
-    while env.agents:
-        action_predict = {
-            agent: _agent.action(agent=agent, action_space=env.action_space(agent),
-                                 observation_space=observations[agent], info=infos[agent])
-            for agent in env.agents
-        }
-        actions = {
-            agent: env.action_space(agent).sample(action_predict[agent])
-            for agent in env.agents
-        }
-        for agent in env.agents:
-            if agent == "discard":
-                discard_input.append(observations[agent]["observation"])
-                discard_output.append(action_predict[agent])
-        observations, rewards, terminations, truncations, infos = env.step(actions)
-    state = env.state
+    for agent in env.agent_iter():
+        observation, _, termination, truncation, info = env.last()
+        if termination or truncation:
+            env.step(None)
+            continue
+        action_predict = _agent.action(
+            agent=agent,
+            action_space=env.action_space(agent),
+            observation_space=observation,
+            info=info,
+        )
+        action = env.action_space(agent).sample(action_predict)
+        if info.get("action_type") == Action.DISCARD:
+            discard_input.append(observation["observation"])
+            discard_output.append(action_predict[: mahjong_v0.NUM_TILE_ACTIONS])
+        env.step(action)
+    state = env.unwrapped.game.state
     state["discard_input"] = discard_input
     state["discard_output"] = discard_output
     env.close()

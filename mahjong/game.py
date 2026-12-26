@@ -1,4 +1,5 @@
 import copy
+import random
 from typing import Optional, Dict, Any
 
 from .action import Action
@@ -8,8 +9,8 @@ from .tile import Tile
 
 
 class Game:
-    def __init__(self):
-        self.board = Board()
+    def __init__(self, rng: Optional[random.Random] = None):
+        self.board = Board(rng=rng)
         self.players = [Player(0), Player(1), Player(2), Player(3)]
         self.turn = 0
         self.over = False

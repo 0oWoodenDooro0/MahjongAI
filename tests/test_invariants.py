@@ -1,11 +1,10 @@
-import random
 from collections import Counter
 from unittest import TestCase
 
 import numpy as np
 
 from env import mahjong_v0
-from mahjong import Tile
+from mahjong import Action, Tile
 
 
 class TestGameInvariants(TestCase):
@@ -53,54 +52,80 @@ class TestGameInvariants(TestCase):
             f"(move_count={game.state.get('move_count')}, last_action={game.state.get('action')})",
         )
 
-    def _assert_observation_and_mask(self, env, observations) -> None:
-        for agent in env.agents:
-            self.assertIn(agent, observations)
-            obs = observations[agent]["observation"]
-            mask = observations[agent]["action_mask"]
+    def _assert_observation_and_mask(self, env, agent: str, observation: dict) -> None:
+        self.assertTrue(env.observation_space(agent).contains(observation))
+        obs = observation["observation"]
+        mask = observation["action_mask"]
 
-            self.assertEqual(obs.shape, (20, 34))
-            self.assertTrue(np.isin(obs, [0, 1]).all())
+        self.assertEqual(obs.shape, (20, 34))
+        self.assertTrue(np.isin(obs, [0, 1]).all())
+        self.assertEqual(mask.shape, (mahjong_v0.ACTION_SPACE_SIZE,))
+        self.assertTrue(np.isin(mask, [0, 1]).all())
 
-            expected_mask_len = env.action_space(agent).n
-            if agent == "discard":
-                self.assertIsNotNone(mask)
-                self.assertEqual(mask.shape, (expected_mask_len,))
-                self.assertTrue(np.isin(mask, [0, 1]).all())
-                self.assertGreaterEqual(int(mask.sum()), 1, f"No legal action for agent={agent}")
-                player_idx = env.game.next_step[0]["discard"]["player"]
-                np.testing.assert_array_equal(mask, env.game.players[player_idx].hand.mask())
-            else:
-                self.assertIsNone(mask)
+        game = env.unwrapped.game
+        if game.over:
+            np.testing.assert_array_equal(
+                mask, np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
+            )
+            return
+
+        next_action = next(iter(game.next_step[0].values()))
+        action_type = next_action["type"]
+        player_idx = next_action["player"]
+        self.assertEqual(agent, f"player_{player_idx}")
+
+        expected_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
+        if action_type == Action.DISCARD:
+            expected_mask[: mahjong_v0.NUM_TILE_ACTIONS] = game.players[
+                player_idx
+            ].hand.mask()
+        elif action_type == Action.CHOW:
+            expected_mask[mahjong_v0.PASS_ACTION] = 1
+            expected_mask[mahjong_v0.CHOW_ACTION] = 1
+        elif action_type == Action.PONG:
+            expected_mask[mahjong_v0.PASS_ACTION] = 1
+            expected_mask[mahjong_v0.PONG_ACTION] = 1
+        elif action_type in (Action.KONG, Action.CLOSEDKONG, Action.ADDKONG):
+            expected_mask[mahjong_v0.PASS_ACTION] = 1
+            expected_mask[mahjong_v0.KONG_ACTION] = 1
+        elif action_type == Action.WIN:
+            expected_mask[mahjong_v0.PASS_ACTION] = 1
+            expected_mask[mahjong_v0.WIN_ACTION] = 1
+        else:
+            self.fail(f"Unexpected action_type: {action_type}")
+
+        self.assertGreaterEqual(int(mask.sum()), 1, f"No legal action for agent={agent}")
+        np.testing.assert_array_equal(mask, expected_mask)
 
     def test_seeded_episodes_preserve_tiles_and_action_masks(self):
         expected_max_steps = 400
         for seed in range(5):
-            random.seed(seed)
             rng = np.random.default_rng(seed)
-            env = mahjong_v0.parallel_env(render_mode=None)
-            observations, _ = env.reset(seed=seed)
+            env = mahjong_v0.env(render_mode=None)
+            env.reset(seed=seed)
 
-            self._assert_tile_conservation(env.game)
-            self._assert_hand_sizes(env.game)
-            self._assert_observation_and_mask(env, observations)
+            self._assert_tile_conservation(env.unwrapped.game)
+            self._assert_hand_sizes(env.unwrapped.game)
 
             steps = 0
-            while env.agents and steps < expected_max_steps:
-                actions = {}
-                for agent in env.agents:
-                    mask = observations[agent]["action_mask"]
-                    if mask is None:
-                        actions[agent] = int(rng.integers(0, env.action_space(agent).n))
-                    else:
-                        legal = np.flatnonzero(mask)
-                        actions[agent] = int(rng.choice(legal))
-                observations, _, _, _, _ = env.step(actions)
+            terminal_agents: set[str] = set()
+            for agent in env.agent_iter(max_iter=expected_max_steps):
+                obs, _, terminated, truncated, _ = env.last()
+                self._assert_observation_and_mask(env, agent, obs)
+                if terminated or truncated:
+                    terminal_agents.add(agent)
+                    env.step(None)
+                else:
+                    legal = np.flatnonzero(obs["action_mask"])
+                    action = int(rng.choice(legal))
+                    env.step(action)
                 steps += 1
-                self._assert_tile_conservation(env.game)
-                self._assert_hand_sizes(env.game)
-                if env.agents:
-                    self._assert_observation_and_mask(env, observations)
+                self._assert_tile_conservation(env.unwrapped.game)
+                self._assert_hand_sizes(env.unwrapped.game)
 
-            self.assertFalse(env.agents, f"Episode with seed={seed} did not terminate within {expected_max_steps} steps")
+            self.assertFalse(
+                env.agents,
+                f"Episode with seed={seed} did not terminate within {expected_max_steps} steps",
+            )
+            self.assertEqual(terminal_agents, set(env.possible_agents))
             env.close()

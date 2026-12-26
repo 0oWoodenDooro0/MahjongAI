@@ -7,12 +7,13 @@ from .tile import Tile
 
 
 class Board:
-    def __init__(self):
+    def __init__(self, rng: Optional[random.Random] = None):
         self.river: list[Tile] = []
         self.wall: list[Tile] = []
         for tile in Tile:
             self.wall.extend((tile, tile, tile, tile))
-        random.shuffle(self.wall)
+        shuffler = random if rng is None else rng
+        shuffler.shuffle(self.wall)
 
     def draw(self) -> Optional[Tile]:
         if len(self.wall) <= 16:

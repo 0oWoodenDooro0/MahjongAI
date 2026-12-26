@@ -1,45 +1,82 @@
-import copy
-from typing import Dict, Any
+import random
+from typing import Any
 
 import numpy as np
 from gymnasium import logger
-from gymnasium.spaces import Discrete, MultiDiscrete
-from pettingzoo.utils.env import ParallelEnv
+from gymnasium.spaces import Box, Dict, Discrete
+from pettingzoo.utils import wrappers
+from pettingzoo.utils.env import AECEnv
 
-from mahjong import Game, Action
+from mahjong import Action, Game
+
+NUM_TILE_ACTIONS = 34
+PASS_ACTION = 34
+CHOW_ACTION = 35
+PONG_ACTION = 36
+KONG_ACTION = 37
+WIN_ACTION = 38
+ACTION_SPACE_SIZE = 39
+
+_ACCEPT_ACTION_BY_TYPE: dict[Action, int] = {
+    Action.CHOW: CHOW_ACTION,
+    Action.PONG: PONG_ACTION,
+    Action.KONG: KONG_ACTION,
+    Action.CLOSEDKONG: KONG_ACTION,
+    Action.ADDKONG: KONG_ACTION,
+    Action.WIN: WIN_ACTION,
+}
 
 
-def parallel_env(render_mode=None):
-    return MahjongParallelEnv(render_mode=render_mode)
+def env(render_mode: str | None = None):
+    wrapped = raw_env(render_mode=render_mode)
+    wrapped = wrappers.AssertOutOfBoundsWrapper(wrapped)
+    wrapped = wrappers.OrderEnforcingWrapper(wrapped)
+    return wrapped
 
 
-class MahjongParallelEnv(ParallelEnv):
-    metadata = {"render_mode": ["human"], "name": "majhong_env_v0"}
+def raw_env(render_mode: str | None = None) -> "MahjongEnv":
+    return MahjongEnv(render_mode=render_mode)
 
-    def __init__(self, render_mode=None):
-        self.state = {}
-        self.possible_agents = ["discard", "chow", "pong", "kong", "win"]
-        self.agent_name_mapping = dict(
-            zip(self.possible_agents, list(range(len(self.possible_agents))), strict=True)
-        )
+
+class MahjongEnv(AECEnv):
+    metadata = {"render_modes": ["human"], "name": "mahjong_env_v0"}
+
+    def __init__(self, render_mode: str | None = None):
+        super().__init__()
+        self.possible_agents = [f"player_{i}" for i in range(4)]
+        self.agent_name_mapping = {
+            agent: idx for idx, agent in enumerate(self.possible_agents)
+        }
         self._observation_spaces = {
-            agent: MultiDiscrete([20, 34]) for agent in self.possible_agents
+            agent: Dict(
+                {
+                    "observation": Box(low=0, high=1, shape=(20, 34), dtype=np.int8),
+                    "action_mask": Box(
+                        low=0, high=1, shape=(ACTION_SPACE_SIZE,), dtype=np.int8
+                    ),
+                }
+            )
+            for agent in self.possible_agents
         }
         self._action_spaces = {
-            "discard": Discrete(34),
-            "chow": Discrete(2),
-            "pong": Discrete(2),
-            "kong": Discrete(2),
-            "win": Discrete(2),
+            agent: Discrete(ACTION_SPACE_SIZE) for agent in self.possible_agents
         }
         self.render_mode = render_mode
+        self._rng: random.Random | None = None
         self.game = Game()
-        self.state = self.game.state
+        self.agents: list[str] = []
+        self.rewards: dict[str, float] = {}
+        self._cumulative_rewards: dict[str, float] = {}
+        self.terminations: dict[str, bool] = {}
+        self.truncations: dict[str, bool] = {}
+        self.infos: dict[str, dict[str, Any]] = {}
+        self.agent_selection: str = self.possible_agents[0]
+        self._skip_agent_selection: str | None = None
 
-    def observation_space(self, agent):
+    def observation_space(self, agent: str):
         return self._observation_spaces[agent]
 
-    def action_space(self, agent):
+    def action_space(self, agent: str):
         return self._action_spaces[agent]
 
     def render(self):
@@ -48,89 +85,131 @@ class MahjongParallelEnv(ParallelEnv):
                 "You are calling render method without specifying any render mode."
             )
             return
-        print(self.state)
+        print(self.game.state)
 
     def close(self):
         pass
 
-    def reset(self, seed=None, options=None):
-        self.game = Game()
+    def reset(self, seed: int | None = None, options: dict | None = None) -> None:
+        if seed is not None:
+            self._rng = random.Random(seed)
+        self.game = Game(rng=self._rng)
         self.game.init_game()
-        next_step = self.game.next_step[0]
-        agent = list(next_step.keys())[0]
-        observations = self._get_observation(agent)
-        infos = self._get_info(agent)
-        self.agents = [agent]
-        self.state = self.game.state
+        self.agents = self.possible_agents[:]
+        self.rewards = {agent: 0.0 for agent in self.agents}
+        self._cumulative_rewards = {agent: 0.0 for agent in self.agents}
+        self.terminations = {agent: False for agent in self.agents}
+        self.truncations = {agent: False for agent in self.agents}
+        self._skip_agent_selection = None
+        self._sync_state_from_game()
         if self.render_mode == "human":
             self.render()
 
-        return observations, infos
+    def step(self, action) -> None:
+        if (
+            self.terminations[self.agent_selection]
+            or self.truncations[self.agent_selection]
+        ):
+            self._was_dead_step(action)
+            return
 
-    def step(self, actions):
-        if not actions:
-            return {}, {}, {}, {}, {}
+        if action is None or isinstance(action, (bool, np.bool_)):
+            raise ValueError(f"Invalid action {action!r} for live agent {self.agent_selection}")
 
-        agent = list(actions.keys())[0]
-        self.game.step(actions[agent])
-        self.state = self.game.state
+        agent = self.agent_selection
+        action_int = int(action)
+        mask = self._get_action_mask(agent)
+        if action_int < 0 or action_int >= ACTION_SPACE_SIZE or mask[action_int] == 0:
+            raise ValueError(f"Illegal action {action_int} for agent {agent}")
+
+        self._cumulative_rewards[agent] = 0.0
+        self._clear_rewards()
+
+        next_action = self._get_next_action()
+        assert next_action is not None
+        if next_action["type"] == Action.DISCARD:
+            game_action = action_int
+        else:
+            game_action = 0 if action_int == PASS_ACTION else 1
+
+        self.game.step(game_action)
         if self.render_mode == "human":
             self.render()
-        if self.game.next_step:
-            next_step = self.game.next_step[0]
-            agent = list(next_step.keys())[0]
-            observations = self._get_observation(agent)
-            rewards = self._get_reward(agent)
-            terminations = self._get_termination(agent)
-            infos = self._get_info(agent)
-            if not terminations[agent]:
-                self.agents = [agent]
-                return (
-                    observations,
-                    rewards,
-                    terminations,
-                    {agent: False for agent in self.agents},
-                    infos,
-                )
 
-        self.agents = []
-        return {}, {}, {}, {}, {}
+        if self.game.over:
+            if self.game.state["win"]:
+                winner = f"player_{self.game.turn}"
+                self.rewards = {
+                    a: (1.0 if a == winner else -1.0) for a in self.agents
+                }
+            else:
+                self.rewards = {a: 0.0 for a in self.agents}
+            self.terminations = {a: True for a in self.agents}
+            self.infos = {a: self._get_info(a) for a in self.agents}
+            self._accumulate_rewards()
+            self._deads_step_first()
+        else:
+            self._sync_state_from_game()
+            self._accumulate_rewards()
 
-    def _get_observation(self, agent: str) -> dict[str, Any]:
-        next_step = self.game.next_step[0]
-        next_action = next_step[agent]
-        action_type = next_action["type"]
-        self_player = self.game.players[next_action["player"]]
+    def observe(self, agent: str) -> dict[str, np.ndarray]:
+        player_idx = self.agent_name_mapping[agent]
+        self_player = self.game.players[player_idx]
         observation = self_player.hand.observation()
         for player in self.game.players:
             if player.turn == self_player.turn:
                 continue
             observation = np.concatenate((observation, player.declaration.observation()))
         observation = np.concatenate((observation, self.game.board.river_observation()))
-        observations = {agent: {"observation": observation,
-                                "action_mask": self_player.hand.mask() if action_type == Action.DISCARD else None}}
-        return observations
+        return {
+            "observation": observation.astype(np.int8, copy=False),
+            "action_mask": self._get_action_mask(agent),
+        }
 
-    def _get_reward(self, agent: str) -> Dict[str, Any]:
+    def _get_next_action(self) -> dict[str, Any] | None:
+        if self.game.over or not self.game.next_step:
+            return None
         next_step = self.game.next_step[0]
-        next_action = next_step[agent]
-        self_player = self.game.players[next_action["player"]]
-        rewards = {agent: self_player.hand.listen_count}
-        return rewards
+        return next(iter(next_step.values()))
 
-    def _get_info(self, agent: str) -> Dict[str, Any]:
-        next_step = self.game.next_step[0]
-        next_action = next_step[agent]
-        self_player = self.game.players[next_action["player"]]
-        dark_tiles = copy.deepcopy(self.game.board.wall)
+    def _sync_state_from_game(self) -> None:
+        next_action = self._get_next_action()
+        assert next_action is not None
+        self.agent_selection = f"player_{next_action['player']}"
+        self.infos = {agent: self._get_info(agent) for agent in self.agents}
+
+    def _get_action_mask(self, agent: str) -> np.ndarray:
+        mask = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
+        next_action = self._get_next_action()
+        if next_action is None:
+            return mask
+        player_idx = self.agent_name_mapping[agent]
+        if next_action["player"] != player_idx:
+            return mask
+        action_type = next_action["type"]
+        if action_type == Action.DISCARD:
+            mask[:NUM_TILE_ACTIONS] = self.game.players[player_idx].hand.mask()
+        else:
+            mask[PASS_ACTION] = 1
+            mask[_ACCEPT_ACTION_BY_TYPE[action_type]] = 1
+        return mask
+
+    def _get_info(self, agent: str) -> dict[str, Any]:
+        player_idx = self.agent_name_mapping[agent]
+        self_player = self.game.players[player_idx]
+        dark_tiles = list(self.game.board.wall)
         for player in self.game.players:
             if player.turn == self_player.turn:
                 continue
-            dark_tiles.extend(copy.deepcopy(player.hand.tiles))
-        return {agent: {
-            "hand": sorted(copy.deepcopy(self_player.hand.tiles)),
+            dark_tiles.extend(player.hand.tiles)
+        next_action = self._get_next_action()
+        action_type = (
+            next_action["type"]
+            if next_action is not None and next_action["player"] == player_idx
+            else None
+        )
+        return {
+            "hand": sorted(self_player.hand.tiles),
             "dark": dark_tiles,
-        }}
-
-    def _get_termination(self, agent: str) -> Dict[str, Any]:
-        return {agent: self.game.over}
+            "action_type": action_type,
+        }
