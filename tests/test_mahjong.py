@@ -34,7 +34,19 @@ class TestMahjongEnv(TestCase):
                     buffer = io.StringIO()
                     with contextlib.redirect_stdout(buffer):
                         with warnings.catch_warnings():
-                            warnings.filterwarnings("ignore", message="Observation.*", category=UserWarning)
+                            warnings.filterwarnings(
+                                "ignore",
+                                message=(
+                                    r"^Observation space for each agent probably should be "
+                                    r"gymnasium\.spaces\.box or gymnasium\.spaces\.discrete$"
+                                ),
+                                category=UserWarning,
+                            )
+                            warnings.filterwarnings(
+                                "ignore",
+                                message=r"^Observation is not a NumPy array$",
+                                category=UserWarning,
+                            )
                             api_test(env, num_cycles=1000)
                     self.assertIn("Passed API test", buffer.getvalue())
                 finally:
@@ -70,10 +82,9 @@ class TestMahjongEnv(TestCase):
 
     def test_reset_seed_is_deterministic(self):
         random_state = random.getstate()
+        env1 = mahjong_v0.env()
+        env2 = mahjong_v0.env()
         try:
-            env1 = mahjong_v0.env()
-            env2 = mahjong_v0.env()
-
             random.seed(111)
             env1.reset(seed=42)
             random.seed(222)
@@ -103,10 +114,9 @@ class TestMahjongEnv(TestCase):
                     action = int(np.flatnonzero(obs1["action_mask"])[0])
                     env1.step(action)
                     env2.step(action)
-
+        finally:
             env1.close()
             env2.close()
-        finally:
             random.setstate(random_state)
 
     def test_render_mode_none_is_quiet_and_human_mode_prints_state(self):

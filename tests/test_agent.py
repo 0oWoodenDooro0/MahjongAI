@@ -54,7 +54,7 @@ class _FakeDataset:
 
 
 class _RecordingAgent(Agent):
-    def action(self, agent, action_space, observation_space, info):  # noqa: ARG002
+    def action(self, agent, action_space, observation_space, info):
         return ("recorded", agent)
 
 
@@ -271,7 +271,7 @@ class _StubModel:
         self._outputs = list(outputs)
         self.calls = 0
 
-    def predict(self, x, verbose=0):  # noqa: ARG002
+    def predict(self, x, verbose=0):
         idx = min(self.calls, len(self._outputs) - 1)
         self.calls += 1
         return np.asarray(self._outputs[idx], dtype=np.float32).reshape((1, mahjong_v0.NUM_TILE_ACTIONS))
@@ -505,7 +505,7 @@ class RunAgentInTimesTest(unittest.TestCase):
         ]
         recorded_seeds: list[int | None] = []
 
-        def _fake_run(_agent, render_mode=None, seed=None):  # noqa: ARG001
+        def _fake_run(_agent, render_mode=None, seed=None):
             recorded_seeds.append(seed)
             return states[len(recorded_seeds) - 1]
 
@@ -524,7 +524,7 @@ class RunAgentInTimesTest(unittest.TestCase):
         states = [{"win": False, "move_count": 5}, {"win": False, "move_count": 7}]
         recorded_seeds: list[int | None] = []
 
-        def _fake_run(_agent, render_mode=None, seed=None):  # noqa: ARG001
+        def _fake_run(_agent, render_mode=None, seed=None):
             recorded_seeds.append(seed)
             return states[len(recorded_seeds) - 1]
 
