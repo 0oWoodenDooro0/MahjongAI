@@ -49,23 +49,22 @@ class Game:
 
     def check_discard_next_step(self, discard_tile: Tile):
         next_step = []
-        for player in self.players:
-            if player.turn == self.turn:
-                continue
-            elif player.can_win(discard_tile):
+        opponents = [
+            self.players[(self.turn + offset) % len(self.players)]
+            for offset in range(1, len(self.players))
+        ]
+        for player in opponents:
+            if player.can_win(discard_tile):
                 next_step.append({"win": {"player": player.turn, "tile": None, "type": Action.WIN}})
-        for player in self.players:
-            if player.turn == self.turn:
-                continue
+        for player in opponents:
             if kong_tiles := player.can_kong(discard_tile):
                 next_step.append({"kong": {"player": player.turn, "tile": kong_tiles, "type": Action.KONG}})
             if pong_tiles := player.can_pong(discard_tile):
                 next_step.append({"pong": {"player": player.turn, "tile": pong_tiles, "type": Action.PONG}})
-        for player in self.players:
-            if player.turn == (self.turn + 1) % len(self.players):
-                if chow_tiles_list := player.can_chow(discard_tile):
-                    for chow_tiles in chow_tiles_list:
-                        next_step.append({"chow": {"player": player.turn, "tile": chow_tiles, "type": Action.CHOW}})
+        next_player = opponents[0]
+        if chow_tiles_list := next_player.can_chow(discard_tile):
+            for chow_tiles in chow_tiles_list:
+                next_step.append({"chow": {"player": next_player.turn, "tile": chow_tiles, "type": Action.CHOW}})
         return next_step
 
     def check_draw_next_step(self):
@@ -82,6 +81,8 @@ class Game:
         return next_step
 
     def step(self, action: int):
+        if self.over:
+            raise RuntimeError("Cannot step a finished game")
         self.state["draw"] = None
         self.state["discard"] = None
         next_step = self.next_step[0]
@@ -94,13 +95,13 @@ class Game:
             case Action.DISCARD:
                 discard_tile = Tile(action)
                 player.discard(discard_tile)
+                if len(player.hand.tiles) not in [1, 4, 7, 10, 13, 16]:
+                    raise Exception("not right hand tiles")
                 self.board.discard_to_river(discard_tile)
                 self.next_step = self.check_discard_next_step(discard_tile)
                 self.turn_next()
                 self.state["move_count"] += 1
                 self.state["discard"] = discard_tile
-                if len(self.get_turn_player().hand.tiles) not in [1, 4, 7, 10, 13, 16]:
-                    raise Exception("not right hand tiles")
             case Action.CHOW:
                 if action == 0 and self.next_step:
                     self.next_step.pop(0)
@@ -146,16 +147,17 @@ class Game:
                 if action == 0 and self.next_step:
                     self.next_step.pop(0)
                 else:
-                    if len(self.get_turn_player().hand.tiles) in [1, 4, 7, 10, 13, 16]:
-                        self.get_turn_player().draw(self.get_discard_tile())
+                    if len(player.hand.tiles) in [1, 4, 7, 10, 13, 16]:
+                        player.draw(self.get_discard_tile())
+                    if len(player.hand.tiles) not in [2, 5, 8, 11, 14, 17]:
+                        raise Exception("not right hand tiles")
+                    self.turn = player.turn
                     self.win()
+                    self.next_step = []
                     self.state["move_count"] += 1
                     self.state["win"] = True
-                    if len(self.get_turn_player().hand.tiles) not in [2, 5, 8, 11, 14, 17]:
-                        print(sorted(self.get_turn_player().hand.tiles))
-                        raise Exception("not right hand tiles")
 
-        if not self.next_step:
+        if not self.over and not self.next_step:
             draw_tile = self.draw()
             self.state["draw"] = draw_tile
             if draw_tile is None:
