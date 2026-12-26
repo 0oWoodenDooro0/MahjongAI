@@ -17,4 +17,4 @@ Review standards for `$code-review` (base-locked against the target branch) and 
 ## Regression Hotspots
 
 - When `mahjong/` meld/tile contracts (`Tile`, `Meld.tiles`, `Declaration.add_kong`, `Player.can_add_kong`) change, verify 136-tile conservation in `tests/test_invariants.py` and meld/player tests.
-- When `mahjong/game.py` step/turn transitions or `Action` encoding change, verify `env/mahjong/mahjong.py` observation shapes, `action_mask` semantics (`None` for binary actions, 34-element hand mask for `discard`), and `agent/` policy mappings.
+- When `mahjong/game.py` step/turn transitions or `Action` encoding change, verify `env/mahjong/mahjong.py` observation shapes, `action_mask` semantics (`Box(0, 1, (39,), int8)` unified mask across `player_0..player_3`), and `agent/` policy mappings.

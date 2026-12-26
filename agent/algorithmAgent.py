@@ -5,7 +5,14 @@ import numpy as np
 from gymnasium.spaces import Discrete
 from keras import saving
 
+from env.mahjong_v0 import ACTION_SPACE_SIZE, NUM_TILE_ACTIONS, PASS_ACTION
 from mahjong import Hand, Tile
+
+
+def _accept_mask(mask: np.ndarray) -> np.ndarray:
+    accept_mask = mask.copy()
+    accept_mask[PASS_ACTION] = 0
+    return accept_mask
 
 
 class Agent(ABC):
@@ -55,9 +62,12 @@ class AlgorithmAgent(Agent):
         }
 
     def action(self, agent: str, observation_space: Dict[str, Any], info: Dict[str, Hand | Any], **kwargs):
-        if agent == "discard":
-            return self.tile_score(info["hand"], info["dark"])
-        return np.array([0, 1], dtype=np.int8)
+        mask = observation_space["action_mask"]
+        if np.any(mask[:NUM_TILE_ACTIONS]):
+            result = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
+            result[:NUM_TILE_ACTIONS] = self.tile_score(info["hand"], info["dark"])
+            return result
+        return _accept_mask(mask)
 
     def tile_score(self, tiles: List[Tile], dark: List[Tile]) -> Sequence[int]:
         parameter = [10, 5, 1]
@@ -93,14 +103,17 @@ class ModelAgent(Agent):
         self.discard_model = saving.load_model(discard_path)
 
     def action(self, agent: str, observation_space: Dict[str, Any], **kwargs):
-        if agent == "discard":
-            predict = self.discard_model.predict(observation_space["observation"].reshape((1, 20, 34)),
-                                                 verbose=0).reshape(34)
-            predict = np.multiply(predict, observation_space["observation"][:][0][:])
-            max_index = np.argmax(predict, axis=-1)
-            predict = np.eye(predict.shape[-1], dtype=np.int8)[max_index]
+        mask = observation_space["action_mask"]
+        if np.any(mask[:NUM_TILE_ACTIONS]):
+            predict = self.discard_model.predict(
+                observation_space["observation"].reshape((1, 20, 34)), verbose=0
+            ).reshape(NUM_TILE_ACTIONS)
+            predict = np.multiply(predict, mask[:NUM_TILE_ACTIONS])
             if not np.any(predict):
                 print("random step")
-                return observation_space['action_mask']
-            return predict
-        return np.array([0, 1], dtype=np.int8)
+                return mask
+            max_index = int(np.argmax(predict, axis=-1))
+            result = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
+            result[max_index] = 1
+            return result
+        return _accept_mask(mask)
