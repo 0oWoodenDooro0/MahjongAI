@@ -1,4 +1,7 @@
+import contextlib
+import io
 import random
+import warnings
 from importlib.util import find_spec
 from unittest import TestCase, skipUnless
 
@@ -17,8 +20,39 @@ _ML_EXTRA_INSTALLED = find_spec("keras") is not None and find_spec("tensorflow")
 
 class TestMahjongEnv(TestCase):
     def test_official_pettingzoo_api_test(self):
-        api_test(mahjong_v0.env(), num_cycles=1000)
-        api_test(mahjong_v0.raw_env(), num_cycles=1000)
+        for factory in (mahjong_v0.env, mahjong_v0.raw_env):
+            with self.subTest(env=factory.__name__):
+                random_state = random.getstate()
+                np_state = np.random.get_state()
+                env = factory()
+                try:
+                    random.seed(0)
+                    np.random.seed(0)
+                    for agent in env.possible_agents:
+                        env.action_space(agent).seed(0)
+                        env.observation_space(agent).seed(0)
+                    buffer = io.StringIO()
+                    with contextlib.redirect_stdout(buffer):
+                        with warnings.catch_warnings():
+                            warnings.filterwarnings(
+                                "ignore",
+                                message=(
+                                    r"^Observation space for each agent probably should be "
+                                    r"gymnasium\.spaces\.box or gymnasium\.spaces\.discrete$"
+                                ),
+                                category=UserWarning,
+                            )
+                            warnings.filterwarnings(
+                                "ignore",
+                                message=r"^Observation is not a NumPy array$",
+                                category=UserWarning,
+                            )
+                            api_test(env, num_cycles=1000)
+                    self.assertIn("Passed API test", buffer.getvalue())
+                finally:
+                    env.close()
+                    random.setstate(random_state)
+                    np.random.set_state(np_state)
 
     def test_metadata_and_spaces(self):
         env = mahjong_v0.raw_env()
@@ -47,41 +81,69 @@ class TestMahjongEnv(TestCase):
         env.close()
 
     def test_reset_seed_is_deterministic(self):
+        random_state = random.getstate()
         env1 = mahjong_v0.env()
         env2 = mahjong_v0.env()
+        try:
+            random.seed(111)
+            env1.reset(seed=42)
+            random.seed(222)
+            env2.reset(seed=42)
 
-        random.seed(111)
-        env1.reset(seed=42)
-        random.seed(222)
-        env2.reset(seed=42)
+            self.assertEqual(env1.agent_selection, env2.agent_selection)
+            for agent in env1.possible_agents:
+                obs1 = env1.observe(agent)
+                obs2 = env2.observe(agent)
+                np.testing.assert_array_equal(obs1["observation"], obs2["observation"])
+                np.testing.assert_array_equal(obs1["action_mask"], obs2["action_mask"])
 
-        self.assertEqual(env1.agent_selection, env2.agent_selection)
-        for agent in env1.possible_agents:
-            obs1 = env1.observe(agent)
-            obs2 = env2.observe(agent)
-            np.testing.assert_array_equal(obs1["observation"], obs2["observation"])
-            np.testing.assert_array_equal(obs1["action_mask"], obs2["action_mask"])
+            for _ in range(15):
+                agent = env1.agent_selection
+                self.assertEqual(agent, env2.agent_selection)
+                obs1, rew1, term1, trunc1, _ = env1.last()
+                obs2, rew2, term2, trunc2, _ = env2.last()
+                np.testing.assert_array_equal(obs1["observation"], obs2["observation"])
+                np.testing.assert_array_equal(obs1["action_mask"], obs2["action_mask"])
+                self.assertEqual((rew1, term1, trunc1), (rew2, term2, trunc2))
+                if term1 or trunc1:
+                    env1.step(None)
+                    env2.step(None)
+                    if not env1.agents:
+                        break
+                else:
+                    action = int(np.flatnonzero(obs1["action_mask"])[0])
+                    env1.step(action)
+                    env2.step(action)
+        finally:
+            env1.close()
+            env2.close()
+            random.setstate(random_state)
 
-        for _ in range(15):
-            agent = env1.agent_selection
-            self.assertEqual(agent, env2.agent_selection)
-            obs1, rew1, term1, trunc1, _ = env1.last()
-            obs2, rew2, term2, trunc2, _ = env2.last()
-            np.testing.assert_array_equal(obs1["observation"], obs2["observation"])
-            np.testing.assert_array_equal(obs1["action_mask"], obs2["action_mask"])
-            self.assertEqual((rew1, term1, trunc1), (rew2, term2, trunc2))
-            if term1 or trunc1:
-                env1.step(None)
-                env2.step(None)
-                if not env1.agents:
-                    break
-            else:
-                action = int(np.flatnonzero(obs1["action_mask"])[0])
-                env1.step(action)
-                env2.step(action)
+    def test_render_mode_none_is_quiet_and_human_mode_prints_state(self):
+        env = mahjong_v0.env(render_mode=None)
+        try:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                env.reset(seed=0)
+                obs, _, _, _, _ = env.last()
+                env.step(int(np.flatnonzero(obs["action_mask"])[0]))
+            self.assertEqual(buffer.getvalue(), "")
+        finally:
+            env.close()
 
-        env1.close()
-        env2.close()
+        env = mahjong_v0.env(render_mode="human")
+        try:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                env.reset(seed=0)
+                after_reset = buffer.getvalue()
+                obs, _, _, _, _ = env.last()
+                env.step(int(np.flatnonzero(obs["action_mask"])[0]))
+            after_step = buffer.getvalue()
+            self.assertNotEqual(after_reset, "")
+            self.assertGreater(len(after_step), len(after_reset))
+        finally:
+            env.close()
 
     def test_terminal_step_emits_rewards_terminations_and_observations_on_win(self):
         env = mahjong_v0.raw_env()

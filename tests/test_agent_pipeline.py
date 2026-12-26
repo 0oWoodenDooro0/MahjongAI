@@ -1,5 +1,7 @@
 """Regression tests for agent/agent.py imports, paths, and training pipeline (issue #55)."""
 
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
@@ -282,7 +284,15 @@ class MakeTrainDataTest(unittest.TestCase):
                 "discard_output": [],
             }
             with mock.patch.object(agent_module, "run_in_agent", return_value=empty_state):
-                make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=1)
+                buffer = io.StringIO()
+                with contextlib.redirect_stdout(buffer):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=1)
+
+            output = buffer.getvalue()
+            self.assertIn("win_times=1", output)
+            self.assertIn("average(win_steps)=0", output)
+            self.assertIn("average(none_win_steps)=0", output)
+            self.assertIn("len(discard_data)=0", output)
 
             data = np.load(data_path)
             labels = np.load(labels_path)
@@ -303,7 +313,15 @@ class MakeTrainDataTest(unittest.TestCase):
             data_path = Path(tmp_dir) / "out" / "data.npy"
             labels_path = Path(tmp_dir) / "out" / "labels.npy"
             with mock.patch.object(agent_module, "run_in_agent", side_effect=episodes):
-                make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=3)
+                buffer = io.StringIO()
+                with contextlib.redirect_stdout(buffer):
+                    make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=3)
+
+            output = buffer.getvalue()
+            self.assertIn("win_times=2", output)
+            self.assertIn("average(win_steps)=0", output)
+            self.assertIn("average(none_win_steps)=2.0", output)
+            self.assertIn("len(discard_data)=2", output)
 
             data = np.load(data_path)
             labels = np.load(labels_path)
@@ -381,12 +399,18 @@ class TrainPipelineTest(unittest.TestCase):
             np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
 
             with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, _FakeDataset)):
-                train(
-                    data_path=data_path,
-                    labels_path=labels_path,
-                    model_path=model_path,
-                    log_dir=log_dir,
-                )
+                buffer = io.StringIO()
+                with contextlib.redirect_stdout(buffer):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        model_path=model_path,
+                        log_dir=log_dir,
+                    )
+
+            output = buffer.getvalue()
+            self.assertIn("loss=0.25", output)
+            self.assertIn("accuracy=0.75", output)
 
             self.assertTrue(log_dir.is_dir())
             self.assertEqual(tracker["tensorboard_log_dirs"], [str(log_dir)])
