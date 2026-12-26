@@ -134,16 +134,21 @@ class ModelAgent(Agent):
 
     def action(self, agent: str, observation_space: Dict[str, Any], **kwargs):
         mask = observation_space["action_mask"]
-        if np.any(mask[:NUM_TILE_ACTIONS]):
-            predict = self.discard_model.predict(
-                observation_space["observation"].reshape((1, *OBSERVATION_SHAPE)),
-                verbose=0,
+        tile_mask = np.asarray(mask[:NUM_TILE_ACTIONS], dtype=bool)
+        if np.any(tile_mask):
+            predict = np.asarray(
+                self.discard_model.predict(
+                    observation_space["observation"].reshape((1, *OBSERVATION_SHAPE)),
+                    verbose=0,
+                )
             ).reshape(NUM_TILE_ACTIONS)
-            predict = np.multiply(predict, mask[:NUM_TILE_ACTIONS])
-            if not np.any(predict):
-                print("random step")
-                return mask
-            max_index = int(np.argmax(predict, axis=-1))
+            valid_legal = tile_mask & np.isfinite(predict)
+            if not np.any(valid_legal) or not np.any(predict[valid_legal]):
+                fallback = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
+                fallback[:NUM_TILE_ACTIONS] = tile_mask.astype(np.int8)
+                return fallback
+            masked_scores = np.where(valid_legal, predict, -np.inf)
+            max_index = int(np.argmax(masked_scores, axis=-1))
             result = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
             result[max_index] = 1
             return result
