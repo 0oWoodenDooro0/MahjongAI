@@ -78,8 +78,7 @@ class Game:
                 next_step.append({"kong": {"player": player.turn, "tile": add_kong_tile, "type": Action.ADDKONG}})
         if closed_kong_tiles := player.can_closed_kong():
             next_step.append({"kong": {"player": player.turn, "tile": closed_kong_tiles, "type": Action.CLOSEDKONG}})
-        if not next_step:
-            next_step.append({"discard": {"player": player.turn, "tile": None, "type": Action.DISCARD}})
+        next_step.append({"discard": {"player": player.turn, "tile": None, "type": Action.DISCARD}})
         return next_step
 
     def step(self, action: int):

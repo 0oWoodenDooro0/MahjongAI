@@ -31,6 +31,28 @@ class TestGameInvariants(TestCase):
                 f"(move_count={game.state.get('move_count')}, last_action={game.state.get('action')})",
             )
 
+    def _assert_hand_sizes(self, game) -> None:
+        extra_tile_players = 0
+        for player in game.players:
+            meld_count = len(player.declaration.melds)
+            expected_base = 16 - 3 * meld_count
+            hand_len = len(player.hand.tiles)
+            self.assertIn(
+                hand_len,
+                (expected_base, expected_base + 1),
+                f"Invalid hand size for player {player.turn}: got {hand_len}, "
+                f"expected {expected_base} or {expected_base + 1} with {meld_count} melds "
+                f"(move_count={game.state.get('move_count')}, last_action={game.state.get('action')})",
+            )
+            if hand_len == expected_base + 1:
+                extra_tile_players += 1
+        self.assertLessEqual(
+            extra_tile_players,
+            1,
+            f"Expected at most 1 player with 3k+2 tiles, got {extra_tile_players} "
+            f"(move_count={game.state.get('move_count')}, last_action={game.state.get('action')})",
+        )
+
     def _assert_observation_and_mask(self, env, observations) -> None:
         for agent in env.agents:
             self.assertIn(agent, observations)
@@ -60,6 +82,7 @@ class TestGameInvariants(TestCase):
             observations, _ = env.reset(seed=seed)
 
             self._assert_tile_conservation(env.game)
+            self._assert_hand_sizes(env.game)
             self._assert_observation_and_mask(env, observations)
 
             steps = 0
@@ -75,6 +98,7 @@ class TestGameInvariants(TestCase):
                 observations, _, _, _, _ = env.step(actions)
                 steps += 1
                 self._assert_tile_conservation(env.game)
+                self._assert_hand_sizes(env.game)
                 if env.agents:
                     self._assert_observation_and_mask(env, observations)
 
