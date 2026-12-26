@@ -1,5 +1,6 @@
 import random
-from unittest import TestCase
+from importlib.util import find_spec
+from unittest import TestCase, skipUnless
 
 import numpy as np
 from gymnasium.spaces import Box, Dict, Discrete
@@ -8,6 +9,10 @@ from pettingzoo.test import api_test
 from agent import AlgorithmAgent, ModelAgent, RandomAgent, create_discard_model, run_in_agent
 from env import mahjong_v0
 from mahjong import Action, Tile, TripletMeld
+
+# The optional [ml] extra (keras + tensorflow) backs ModelAgent/checkpoint code paths;
+# the canonical core-only environment must not require it.
+_ML_EXTRA_INSTALLED = find_spec("keras") is not None and find_spec("tensorflow") is not None
 
 
 class TestMahjongEnv(TestCase):
@@ -455,11 +460,13 @@ class TestMahjongEnv(TestCase):
                 self.assertEqual(env.rewards, {a: 0.0 for a in env.agents})
         env.close()
 
-    def test_model_agent_and_discard_model_consume_observation_shape(self):
+    @skipUnless(_ML_EXTRA_INSTALLED, "requires the optional [ml] extra: uv sync --extra ml")
+    def test_discard_model_consume_observation_shape(self):
         model = create_discard_model()
         self.assertEqual(model.input_shape, (None, 26, 34))
         self.assertEqual(model.output_shape, (None, 34))
 
+    def test_model_agent_action_consumes_observation_shape(self):
         seen_shapes: list[tuple[int, ...]] = []
 
         class _StubModel:

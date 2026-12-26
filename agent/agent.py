@@ -2,13 +2,11 @@ import os
 from typing import Any, Dict, SupportsIndex, Sequence
 
 import numpy as np
-from keras import Model, layers, optimizers, saving, losses, callbacks, metrics
-from tensorflow.data import Dataset
 
 try:
-    from .algorithmAgent import Agent, ModelAgent
+    from .algorithmAgent import Agent, ModelAgent, _require_ml
 except ImportError:
-    from algorithmAgent import Agent, ModelAgent
+    from algorithmAgent import Agent, ModelAgent, _require_ml
 from env import mahjong_v0
 from mahjong import Action
 
@@ -24,6 +22,9 @@ MAX_EPISODES = 1000
 
 
 def create_discard_model():
+    keras, _dataset = _require_ml()
+    layers = keras.layers
+    Model = keras.Model
     inputs = layers.Input(shape=mahjong_v0.OBSERVATION_SHAPE)
     reshape = layers.Reshape((*mahjong_v0.OBSERVATION_SHAPE, 1))(inputs)
     conv2d_1 = layers.Conv2D(256, (4, 1))(reshape)
@@ -46,8 +47,9 @@ def create_discard_model():
 
 
 def load_model(path: str):
+    keras, _dataset = _require_ml()
     if os.path.exists(path):
-        model = saving.load_model(path)
+        model = keras.saving.load_model(path)
         return model
     else:
         model = create_discard_model()
@@ -136,6 +138,11 @@ def run_agent_in_times(agent: Agent, times=1000):
 
 
 def train(data_path, labels_path, lr=0.001, epochs=1, batch_size=None):
+    keras, _dataset = _require_ml()
+    callbacks = keras.callbacks
+    optimizers = keras.optimizers
+    losses = keras.losses
+    metrics = keras.metrics
     discard_input_data = load_np_data(data_path, (0, *mahjong_v0.OBSERVATION_SHAPE))
     discard_output_data = load_np_data(labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS))
 
@@ -165,6 +172,7 @@ def train(data_path, labels_path, lr=0.001, epochs=1, batch_size=None):
 
 
 def split_data(data: np.ndarray, labels: np.ndarray, test_rate=0.2, validation_rate=0.1):
+    _keras, Dataset = _require_ml()
     dataset_size = len(labels)
     dataset = Dataset.from_tensor_slices((data, labels))
     test_size = int(dataset_size * test_rate)

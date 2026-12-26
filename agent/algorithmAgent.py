@@ -3,7 +3,6 @@ from typing import Dict, Any, List, Sequence
 
 import numpy as np
 from gymnasium.spaces import Discrete
-from keras import saving
 
 from env.mahjong_v0 import (
     ACTION_SPACE_SIZE,
@@ -12,6 +11,31 @@ from env.mahjong_v0 import (
     PASS_ACTION,
 )
 from mahjong import Hand, Tile
+
+_ML_INSTALL_HINT = (
+    "keras and tensorflow are optional ML dependencies required for ModelAgent "
+    "and the training pipeline. They are not part of the core install; add them "
+    "with the ml extra: uv sync --extra ml"
+)
+
+
+def _require_ml():
+    """Lazily import the optional ML stack and return ``(keras, Dataset)``.
+
+    ``keras`` and ``tensorflow.data.Dataset`` come from the optional ``[ml]``
+    extra. Raises :class:`ImportError` (chained from the underlying
+    :class:`ModuleNotFoundError`) with an install hint when either package is
+    missing.
+    """
+    try:
+        import keras
+        from tensorflow.data import Dataset
+    except ModuleNotFoundError as exc:
+        missing = exc.name or ""
+        if missing in ("keras", "tensorflow") or missing.startswith(("keras.", "tensorflow.")):
+            raise ImportError(_ML_INSTALL_HINT) from exc
+        raise
+    return keras, Dataset
 
 
 def _accept_mask(mask: np.ndarray) -> np.ndarray:
@@ -105,7 +129,8 @@ class RandomAgent(Agent):
 
 class ModelAgent(Agent):
     def __init__(self, discard_path: str):
-        self.discard_model = saving.load_model(discard_path)
+        keras, _dataset = _require_ml()
+        self.discard_model = keras.saving.load_model(discard_path)
 
     def action(self, agent: str, observation_space: Dict[str, Any], **kwargs):
         mask = observation_space["action_mask"]
