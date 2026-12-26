@@ -30,3 +30,26 @@ class TestDeclaration(TestCase):
                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), np.asarray(
                 [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             np.zeros(34)]), declaration.observation())
+
+    def test_init_copies_input_list(self):
+        source = [TripletMeld((Tile.C1, Tile.C1, Tile.C1))]
+        declaration = Declaration(source)
+        source.append(TripletMeld((Tile.C2, Tile.C2, Tile.C2)))
+        self.assertEqual(len(declaration), 1)
+
+        declaration.call(TripletMeld((Tile.C3, Tile.C3, Tile.C3)))
+        self.assertEqual(len(source), 2)
+
+    def test_declaration_is_iterable_not_iterator_or_descriptor(self):
+        meld = TripletMeld((Tile.C1, Tile.C1, Tile.C1))
+        declaration = Declaration([meld])
+        self.assertEqual(list(declaration), [meld])
+        self.assertFalse(hasattr(declaration, "__next__"))
+        self.assertFalse(hasattr(declaration, "__get__"))
+        with self.assertRaises(TypeError):
+            next(declaration)
+
+        class Holder:
+            decl = declaration
+
+        self.assertIs(Holder().decl, declaration)

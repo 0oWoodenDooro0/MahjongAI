@@ -8,7 +8,7 @@ class Meld(ABC):
     def __init__(self, tiles: Tuple[Tile, Tile, Tile] | Tuple[Tile, Tile, Tile, Tile]):
         if not self.is_valid(tiles):
             raise ValueError("Invalid tiles of Meld")
-        self.tiles = tiles
+        self.tiles = tuple(tiles)
 
     def __iter__(self):
         return iter(self.tiles)
@@ -18,9 +18,6 @@ class Meld(ABC):
     def is_valid(tiles: Tuple[Tile, Tile, Tile] | Tuple[Tile, Tile, Tile, Tile]) -> bool:
         pass
 
-    def __next__(self):
-        return next(self.__iter__())
-
 
 class TripletMeld(Meld):
     def __init__(self, tiles: Tuple[Tile, Tile, Tile]):
@@ -28,7 +25,7 @@ class TripletMeld(Meld):
 
     @staticmethod
     def is_valid(tiles: Tuple[Tile, Tile, Tile]) -> bool:
-        return tiles.count(tiles[0]) == 3
+        return len(tiles) == 3 and tiles.count(tiles[0]) == 3
 
 
 class SequenceMeld(Meld):
@@ -37,6 +34,8 @@ class SequenceMeld(Meld):
 
     @staticmethod
     def is_valid(tiles: Tuple[Tile, Tile, Tile]) -> bool:
+        if len(tiles) != 3:
+            return False
         min_tile = min(tiles)
         if min_tile >= Tile.W1:
             return False
@@ -53,4 +52,4 @@ class QuadrupletMeld(Meld):
 
     @staticmethod
     def is_valid(tiles: Tuple[Tile, Tile, Tile, Tile]) -> bool:
-        return tiles.count(tiles[0]) == 4
+        return len(tiles) == 4 and tiles.count(tiles[0]) == 4

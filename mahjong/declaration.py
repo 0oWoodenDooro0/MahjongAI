@@ -6,10 +6,8 @@ from .meld import Meld, Tile, QuadrupletMeld, TripletMeld
 
 
 class Declaration:
-    def __init__(self, melds: List[Meld] = None):
-        self.melds: List[Meld] = melds
-        if self.melds is None:
-            self.melds = []
+    def __init__(self, melds: List[Meld] | None = None):
+        self.melds: List[Meld] = [] if melds is None else list(melds)
 
     def call(self, meld: Meld):
         self.melds.append(meld)
@@ -31,9 +29,6 @@ class Declaration:
             observation.append(np.where(mask > i, 1, 0))
         return np.asarray(observation, dtype=np.int8)
 
-    def __get__(self, instance, owner):
-        return self.melds
-
     def __len__(self):
         return len(self.melds)
 
@@ -45,6 +40,3 @@ class Declaration:
 
     def __iter__(self):
         return iter(self.melds)
-
-    def __next__(self):
-        return next(self.__iter__())

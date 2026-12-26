@@ -17,6 +17,22 @@ class TestHand(TestCase):
         hand.discard(Tile.C3)
         self.assertEqual([Tile.C1, Tile.C2], hand.tiles)
 
+    def test_init_copies_input_list(self):
+        source = [Tile.C1, Tile.C2]
+        hand = Hand(source)
+        source.append(Tile.C3)
+        self.assertEqual([Tile.C1, Tile.C2], hand.tiles)
+
+        hand.draw(Tile.D1)
+        self.assertEqual([Tile.C1, Tile.C2, Tile.C3], source)
+
+    def test_hand_is_iterable_not_iterator(self):
+        hand = Hand([Tile.C1, Tile.C2])
+        self.assertEqual(list(hand), [Tile.C1, Tile.C2])
+        self.assertFalse(hasattr(hand, "__next__"))
+        with self.assertRaises(TypeError):
+            next(hand)
+
     def test_count(self):
         hand = Hand([Tile.C1, Tile.C2, Tile.C2])
         self.assertEqual(2, hand.count(Tile.C2))
