@@ -21,29 +21,45 @@ class Player:
             raise ValueError("tile not in hand")
         self.hand.discard(tile)
 
+    def _validate_hand_tiles(self, required: Counter[Tile]):
+        for tile, count in required.items():
+            if self.hand.count(tile) < count:
+                raise ValueError("tile not in hand")
+
     def add_to_declaration(self, meld: Meld):
+        self._validate_hand_tiles(Counter(meld))
         for tile in meld:
             self.discard(tile)
         self.declaration.call(meld)
 
+    def _claim_meld(self, meld: Meld, discard_tile: Tile):
+        required = Counter(meld)
+        if required[discard_tile] == 0:
+            raise ValueError("discard_tile not in meld")
+        required[discard_tile] -= 1
+        self._validate_hand_tiles(required)
+        for tile, count in required.items():
+            for _ in range(count):
+                self.discard(tile)
+        self.declaration.call(meld)
+
     def chow(self, chow_tiles: SequenceMeld, discard_tile: Tile):
-        self.hand.draw(discard_tile)
-        self.add_to_declaration(chow_tiles)
+        self._claim_meld(chow_tiles, discard_tile)
 
     def pong(self, pong_tiles: TripletMeld, discard_tile: Tile):
-        self.hand.draw(discard_tile)
-        self.add_to_declaration(pong_tiles)
+        self._claim_meld(pong_tiles, discard_tile)
 
     def kong(self, kong_tiles: QuadrupletMeld, discard_tile: Tile):
-        self.hand.draw(discard_tile)
-        self.add_to_declaration(kong_tiles)
+        self._claim_meld(kong_tiles, discard_tile)
 
     def closed_kong(self, closed_kong_tiles: QuadrupletMeld):
         self.add_to_declaration(closed_kong_tiles)
 
     def add_kong(self, add_kong_tile: Tile):
-        self.discard(add_kong_tile)
+        if add_kong_tile not in self.hand:
+            raise ValueError("tile not in hand")
         self.declaration.add_kong(add_kong_tile)
+        self.hand.discard(add_kong_tile)
 
     def can_chow(self, discard_tile: Tile) -> Optional[List[SequenceMeld]]:
         if discard_tile >= Tile.W1:

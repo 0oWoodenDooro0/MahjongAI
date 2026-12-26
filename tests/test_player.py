@@ -71,6 +71,89 @@ class TestPlayer(TestCase):
         self.assertEqual(0, len(player.hand))
         self.assertEqual((Tile.C1, Tile.C1, Tile.C1, Tile.C1), player.declaration[0].tiles)
 
+    def test_add_to_declaration_atomic_on_validation_failure(self):
+        player = Player(0)
+        player.hand = Hand([Tile.C1, Tile.C2])
+        with self.assertRaises(ValueError):
+            player.add_to_declaration(SequenceMeld((Tile.C1, Tile.C2, Tile.C3)))
+        self.assertEqual([Tile.C1, Tile.C2], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+        player.hand = Hand([Tile.C1, Tile.C1])
+        with self.assertRaises(ValueError):
+            player.add_to_declaration(TripletMeld((Tile.C1, Tile.C1, Tile.C1)))
+        self.assertEqual([Tile.C1, Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+    def test_chow_atomic_on_validation_failure(self):
+        player = Player(0)
+        player.hand = Hand([Tile.C1])
+        with self.assertRaises(ValueError):
+            player.chow(SequenceMeld((Tile.C1, Tile.C2, Tile.C3)), Tile.C2)
+        self.assertEqual([Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+        player.hand = Hand([Tile.C1, Tile.C2, Tile.C3])
+        with self.assertRaises(ValueError):
+            player.chow(SequenceMeld((Tile.C1, Tile.C2, Tile.C3)), Tile.D9)
+        self.assertEqual([Tile.C1, Tile.C2, Tile.C3], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+    def test_pong_atomic_on_validation_failure(self):
+        player = Player(0)
+        player.hand = Hand([Tile.C1])
+        with self.assertRaises(ValueError):
+            player.pong(TripletMeld((Tile.C1, Tile.C1, Tile.C1)), Tile.C1)
+        self.assertEqual([Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+        player.hand = Hand([Tile.C1, Tile.C1, Tile.C1])
+        with self.assertRaises(ValueError):
+            player.pong(TripletMeld((Tile.C1, Tile.C1, Tile.C1)), Tile.D1)
+        self.assertEqual([Tile.C1, Tile.C1, Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+    def test_kong_atomic_on_validation_failure(self):
+        player = Player(0)
+        player.hand = Hand([Tile.C1, Tile.C1])
+        with self.assertRaises(ValueError):
+            player.kong(QuadrupletMeld((Tile.C1, Tile.C1, Tile.C1, Tile.C1)), Tile.C1)
+        self.assertEqual([Tile.C1, Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+        player.hand = Hand([Tile.C1, Tile.C1, Tile.C1, Tile.C1])
+        with self.assertRaises(ValueError):
+            player.kong(QuadrupletMeld((Tile.C1, Tile.C1, Tile.C1, Tile.C1)), Tile.D1)
+        self.assertEqual([Tile.C1, Tile.C1, Tile.C1, Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+    def test_closed_kong_atomic_on_validation_failure(self):
+        player = Player(0)
+        player.hand = Hand([Tile.C1, Tile.C1, Tile.C1])
+        with self.assertRaises(ValueError):
+            player.closed_kong(QuadrupletMeld((Tile.C1, Tile.C1, Tile.C1, Tile.C1)))
+        self.assertEqual([Tile.C1, Tile.C1, Tile.C1], player.hand.tiles)
+        self.assertEqual([], player.declaration.melds)
+
+    def test_add_kong_atomic_on_validation_failure(self):
+        player = Player(0)
+        existing = TripletMeld((Tile.C2, Tile.C2, Tile.C2))
+        player.hand = Hand([Tile.C1, Tile.D2])
+        player.declaration = Declaration([existing])
+        with self.assertRaises(ValueError):
+            player.add_kong(Tile.C1)
+        self.assertEqual([Tile.C1, Tile.D2], player.hand.tiles)
+        self.assertEqual([existing], player.declaration.melds)
+
+        matching = TripletMeld((Tile.C1, Tile.C1, Tile.C1))
+        player.hand = Hand([Tile.D2])
+        player.declaration = Declaration([matching])
+        with self.assertRaises(ValueError):
+            player.add_kong(Tile.C1)
+        self.assertEqual([Tile.D2], player.hand.tiles)
+        self.assertIsInstance(player.declaration[0], TripletMeld)
+        self.assertEqual((Tile.C1, Tile.C1, Tile.C1), player.declaration[0].tiles)
+
     def test_can_chow(self):
         player = Player(0)
         player.hand = Hand([Tile.C3, Tile.C2])

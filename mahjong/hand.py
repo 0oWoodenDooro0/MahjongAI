@@ -67,10 +67,8 @@ def _combine_blocks(
 
 
 class Hand:
-    def __init__(self, tiles: List[Tile] = None):
-        self.tiles = tiles
-        if tiles is None:
-            self.tiles = []
+    def __init__(self, tiles: List[Tile] | None = None):
+        self.tiles: List[Tile] = [] if tiles is None else list(tiles)
 
     def draw(self, tile: Tile):
         self.tiles.append(tile)
@@ -164,6 +162,3 @@ class Hand:
 
     def __iter__(self):
         return iter(self.tiles)
-
-    def __next__(self):
-        return next(self.__iter__())
