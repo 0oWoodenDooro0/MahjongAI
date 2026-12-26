@@ -215,12 +215,7 @@ class MahjongEnv(AECEnv):
             candidate[0, tile_idx] = 1
             candidate[1, tile_idx] = 1
         elif action_type == Action.WIN:
-            self_player = self.game.players[player_idx]
-            if len(self_player.hand.tiles) % 3 == 1:
-                trigger_tile = self.game.board.river[-1]
-            else:
-                trigger_tile = self_player.hand.tiles[-1]
-            candidate[0, int(trigger_tile)] = 1
+            candidate[0, int(next_action["tile"])] = 1
         return candidate
 
     def _get_next_action(self) -> dict[str, Any] | None:

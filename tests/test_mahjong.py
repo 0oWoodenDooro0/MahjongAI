@@ -466,6 +466,59 @@ class TestMahjongEnv(TestCase):
         np.testing.assert_array_equal(obs[25], expected_d1)
         env.close()
 
+    def test_observation_win_candidate_uses_payload_tile_for_self_draw_and_discard(self):
+        env = mahjong_v0.raw_env()
+        env.reset(seed=0)
+
+        # 1. Self-draw win: payload tile differs from hand.tiles[-1].
+        env.game.turn = 0
+        env.game.players[0].hand.tiles = [
+            Tile.C1, Tile.C2, Tile.C3,
+            Tile.C4, Tile.C5, Tile.C6,
+            Tile.C7, Tile.C8, Tile.C9,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.Dragon1, Tile.Dragon1,
+        ]
+        env.game.next_step = env.game.check_draw_next_step(Tile.C1)
+        env._sync_state_from_game()
+
+        self.assertEqual(env.infos["player_0"]["action_type"], Action.WIN)
+        obs = env.observe("player_0")["observation"]
+        expected_c1 = np.zeros(34, dtype=np.int8)
+        expected_c1[int(Tile.C1)] = 1
+        np.testing.assert_array_equal(obs[24], expected_c1)
+        np.testing.assert_array_equal(obs[25], np.zeros(34, dtype=np.int8))
+
+        # 2. Discard win: payload tile is the discarded tile.
+        env.game.players[0].hand.tiles = [
+            Tile.Dragon1,
+            Tile.C1, Tile.C3, Tile.C5, Tile.C7, Tile.C9,
+            Tile.D1, Tile.D3, Tile.D5, Tile.D7, Tile.D9,
+            Tile.B1, Tile.B3, Tile.B5, Tile.B7, Tile.B9,
+            Tile.W4,
+        ]
+        env.game.players[1].hand.tiles = [
+            Tile.C1, Tile.C1, Tile.C1,
+            Tile.C2, Tile.C3, Tile.C4,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.W1, Tile.W1, Tile.W1,
+            Tile.Dragon1,
+        ]
+        env.game.turn = 0
+        env.game.next_step = env.game.check_discard_next_step(Tile.Dragon1)
+        env._sync_state_from_game()
+
+        self.assertEqual(env.agent_selection, "player_1")
+        self.assertEqual(env.infos["player_1"]["action_type"], Action.WIN)
+        obs = env.observe("player_1")["observation"]
+        expected_d1 = np.zeros(34, dtype=np.int8)
+        expected_d1[int(Tile.Dragon1)] = 1
+        np.testing.assert_array_equal(obs[24], expected_d1)
+        np.testing.assert_array_equal(obs[25], np.zeros(34, dtype=np.int8))
+        env.close()
+
     def test_self_draw_win_awards_positive_reward_to_winner_and_negative_to_others(self):
         env = mahjong_v0.raw_env()
         env.reset(seed=0)

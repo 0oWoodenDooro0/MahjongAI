@@ -103,9 +103,11 @@ class TestGameInvariants(TestCase):
             expected_meld[int(next_action["tile"])] = 1
         elif action_type == Action.WIN:
             if len(self_player.hand.tiles) % 3 == 1:
-                expected_trigger[int(game.board.river[-1])] = 1
+                expected_win_tile = game.board.river[-1]
             else:
-                expected_trigger[int(self_player.hand.tiles[-1])] = 1
+                expected_win_tile = self_player.hand.tiles[-1]
+            self.assertEqual(next_action["tile"], expected_win_tile)
+            expected_trigger[int(expected_win_tile)] = 1
         np.testing.assert_array_equal(obs[24], expected_trigger)
         np.testing.assert_array_equal(obs[25], expected_meld)
 

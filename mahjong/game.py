@@ -22,7 +22,7 @@ class Game:
         self.deal()
         draw_tile = self.draw()
         self.get_turn_player().draw(draw_tile)
-        self.next_step = self.check_draw_next_step()
+        self.next_step = self.check_draw_next_step(draw_tile)
 
     def deal(self):
         for _ in range(16):
@@ -49,7 +49,7 @@ class Game:
             self.next_step = []
             return
         player.draw(draw_tile)
-        self.next_step = self.check_draw_next_step()
+        self.next_step = self.check_draw_next_step(draw_tile)
 
     def get_discard_tile(self) -> Tile:
         return self.board.get_last_discard_tile()
@@ -71,7 +71,7 @@ class Game:
         ]
         for player in opponents:
             if player.can_win(discard_tile):
-                next_step.append({"win": {"player": player.turn, "tile": None, "type": Action.WIN}})
+                next_step.append({"win": {"player": player.turn, "tile": discard_tile, "type": Action.WIN}})
         for player in opponents:
             if kong_tiles := player.can_kong(discard_tile):
                 next_step.append({"kong": {"player": player.turn, "tile": kong_tiles, "type": Action.KONG}})
@@ -83,11 +83,12 @@ class Game:
                 next_step.append({"chow": {"player": next_player.turn, "tile": chow_tiles, "type": Action.CHOW}})
         return next_step
 
-    def check_draw_next_step(self):
+    def check_draw_next_step(self, draw_tile: Optional[Tile] = None):
         next_step = []
         player = self.get_turn_player()
         if player.can_self_win():
-            next_step.append({"win": {"player": player.turn, "tile": None, "type": Action.WIN}})
+            win_tile = draw_tile if draw_tile is not None else player.hand.tiles[-1]
+            next_step.append({"win": {"player": player.turn, "tile": win_tile, "type": Action.WIN}})
         if add_kong_tile_list := player.can_add_kong():
             for add_kong_tile in add_kong_tile_list:
                 next_step.append({"kong": {"player": player.turn, "tile": add_kong_tile, "type": Action.ADDKONG}})
@@ -180,6 +181,6 @@ class Game:
                 self.over = True
                 return
             self.get_turn_player().draw(draw_tile)
-            self.next_step = self.check_draw_next_step()
+            self.next_step = self.check_draw_next_step(draw_tile)
 
         self.state["hand"] = sorted(copy.deepcopy(self.get_turn_player().hand.tiles))
