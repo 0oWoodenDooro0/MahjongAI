@@ -57,13 +57,27 @@ class TestGameInvariants(TestCase):
         obs = observation["observation"]
         mask = observation["action_mask"]
 
-        self.assertEqual(obs.shape, (20, 34))
+        self.assertEqual(obs.shape, (26, 34))
         self.assertTrue(np.isin(obs, [0, 1]).all())
         self.assertEqual(mask.shape, (mahjong_v0.ACTION_SPACE_SIZE,))
         self.assertTrue(np.isin(mask, [0, 1]).all())
 
         game = env.unwrapped.game
+        player_idx = env.unwrapped.agent_name_mapping[agent]
+        self_player = game.players[player_idx]
+        np.testing.assert_array_equal(obs[0:4], self_player.hand.observation())
+        np.testing.assert_array_equal(obs[4:8], self_player.declaration.observation())
+        for offset in range(1, 4):
+            opp = game.players[(player_idx + offset) % 4]
+            start = 4 + offset * 4
+            np.testing.assert_array_equal(
+                obs[start : start + 4], opp.declaration.observation()
+            )
+        np.testing.assert_array_equal(obs[20:24], game.board.river_observation())
+
         if game.over:
+            np.testing.assert_array_equal(obs[24], np.zeros(34, dtype=np.int8))
+            np.testing.assert_array_equal(obs[25], np.zeros(34, dtype=np.int8))
             np.testing.assert_array_equal(
                 mask, np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
             )
@@ -71,8 +85,29 @@ class TestGameInvariants(TestCase):
 
         next_action = next(iter(game.next_step[0].values()))
         action_type = next_action["type"]
-        player_idx = next_action["player"]
-        self.assertEqual(agent, f"player_{player_idx}")
+        next_player_idx = next_action["player"]
+        self.assertEqual(agent, f"player_{next_player_idx}")
+
+        expected_trigger = np.zeros(34, dtype=np.int8)
+        expected_meld = np.zeros(34, dtype=np.int8)
+        if action_type in (Action.CHOW, Action.PONG, Action.KONG):
+            expected_trigger[int(game.board.river[-1])] = 1
+            for tile in next_action["tile"]:
+                expected_meld[int(tile)] = 1
+        elif action_type == Action.CLOSEDKONG:
+            expected_trigger[int(next_action["tile"].tiles[0])] = 1
+            for tile in next_action["tile"]:
+                expected_meld[int(tile)] = 1
+        elif action_type == Action.ADDKONG:
+            expected_trigger[int(next_action["tile"])] = 1
+            expected_meld[int(next_action["tile"])] = 1
+        elif action_type == Action.WIN:
+            if len(self_player.hand.tiles) % 3 == 1:
+                expected_trigger[int(game.board.river[-1])] = 1
+            else:
+                expected_trigger[int(self_player.hand.tiles[-1])] = 1
+        np.testing.assert_array_equal(obs[24], expected_trigger)
+        np.testing.assert_array_equal(obs[25], expected_meld)
 
         expected_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
         if action_type == Action.DISCARD:
@@ -109,13 +144,16 @@ class TestGameInvariants(TestCase):
 
             steps = 0
             terminal_agents: set[str] = set()
+            terminal_rewards: dict[str, float] = {}
             for agent in env.agent_iter(max_iter=expected_max_steps):
-                obs, _, terminated, truncated, _ = env.last()
+                obs, reward, terminated, truncated, _ = env.last()
                 self._assert_observation_and_mask(env, agent, obs)
                 if terminated or truncated:
                     terminal_agents.add(agent)
+                    terminal_rewards[agent] = reward
                     env.step(None)
                 else:
+                    self.assertEqual(reward, 0.0)
                     legal = np.flatnonzero(obs["action_mask"])
                     action = int(rng.choice(legal))
                     env.step(action)
@@ -128,4 +166,12 @@ class TestGameInvariants(TestCase):
                 f"Episode with seed={seed} did not terminate within {expected_max_steps} steps",
             )
             self.assertEqual(terminal_agents, set(env.possible_agents))
+            if env.unwrapped.game.state["win"]:
+                winner = f"player_{env.unwrapped.game.turn}"
+                expected_rewards = {
+                    a: (1.0 if a == winner else -1.0) for a in env.possible_agents
+                }
+            else:
+                expected_rewards = {a: 0.0 for a in env.possible_agents}
+            self.assertEqual(terminal_rewards, expected_rewards)
             env.close()

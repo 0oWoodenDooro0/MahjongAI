@@ -17,6 +17,17 @@ KONG_ACTION = 37
 WIN_ACTION = 38
 ACTION_SPACE_SIZE = 39
 
+OBSERVATION_CHANNELS = 26
+OBSERVATION_SHAPE = (OBSERVATION_CHANNELS, NUM_TILE_ACTIONS)
+OBS_OWN_HAND_SLICE = slice(0, 4)
+OBS_OWN_DECLARATION_SLICE = slice(4, 8)
+OBS_DOWNSTREAM_DECLARATION_SLICE = slice(8, 12)
+OBS_ACROSS_DECLARATION_SLICE = slice(12, 16)
+OBS_UPSTREAM_DECLARATION_SLICE = slice(16, 20)
+OBS_RIVER_SLICE = slice(20, 24)
+OBS_CANDIDATE_TILE_PLANE = 24
+OBS_CANDIDATE_MELD_PLANE = 25
+
 _ACCEPT_ACTION_BY_TYPE: dict[Action, int] = {
     Action.CHOW: CHOW_ACTION,
     Action.PONG: PONG_ACTION,
@@ -50,7 +61,9 @@ class MahjongEnv(AECEnv):
         self._observation_spaces = {
             agent: Dict(
                 {
-                    "observation": Box(low=0, high=1, shape=(20, 34), dtype=np.int8),
+                    "observation": Box(
+                        low=0, high=1, shape=OBSERVATION_SHAPE, dtype=np.int8
+                    ),
                     "action_mask": Box(
                         low=0, high=1, shape=(ACTION_SPACE_SIZE,), dtype=np.int8
                     ),
@@ -159,16 +172,56 @@ class MahjongEnv(AECEnv):
     def observe(self, agent: str) -> dict[str, np.ndarray]:
         player_idx = self.agent_name_mapping[agent]
         self_player = self.game.players[player_idx]
-        observation = self_player.hand.observation()
-        for player in self.game.players:
-            if player.turn == self_player.turn:
-                continue
-            observation = np.concatenate((observation, player.declaration.observation()))
-        observation = np.concatenate((observation, self.game.board.river_observation()))
+        num_players = len(self.game.players)
+        blocks = [
+            self_player.hand.observation(),
+            self_player.declaration.observation(),
+            *(
+                self.game.players[
+                    (player_idx + offset) % num_players
+                ].declaration.observation()
+                for offset in range(1, num_players)
+            ),
+            self.game.board.river_observation(),
+            self._candidate_observation(player_idx),
+        ]
+        observation = np.concatenate(blocks, axis=0)
         return {
             "observation": observation.astype(np.int8, copy=False),
             "action_mask": self._get_action_mask(agent),
         }
+
+    def _candidate_observation(self, player_idx: int) -> np.ndarray:
+        candidate = np.zeros((2, NUM_TILE_ACTIONS), dtype=np.int8)
+        next_action = self._get_next_action()
+        if next_action is None or next_action["player"] != player_idx:
+            return candidate
+
+        action_type = next_action["type"]
+        if action_type == Action.DISCARD:
+            return candidate
+
+        if action_type in (Action.CHOW, Action.PONG, Action.KONG):
+            candidate[0, int(self.game.board.river[-1])] = 1
+            for tile in next_action["tile"]:
+                candidate[1, int(tile)] = 1
+        elif action_type == Action.CLOSEDKONG:
+            meld = next_action["tile"]
+            candidate[0, int(meld.tiles[0])] = 1
+            for tile in meld:
+                candidate[1, int(tile)] = 1
+        elif action_type == Action.ADDKONG:
+            tile_idx = int(next_action["tile"])
+            candidate[0, tile_idx] = 1
+            candidate[1, tile_idx] = 1
+        elif action_type == Action.WIN:
+            self_player = self.game.players[player_idx]
+            if len(self_player.hand.tiles) % 3 == 1:
+                trigger_tile = self.game.board.river[-1]
+            else:
+                trigger_tile = self_player.hand.tiles[-1]
+            candidate[0, int(trigger_tile)] = 1
+        return candidate
 
     def _get_next_action(self) -> dict[str, Any] | None:
         if self.game.over or not self.game.next_step:
