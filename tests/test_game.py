@@ -340,6 +340,203 @@ class TestGame(TestCase):
                 win_players = [step["win"]["player"] for step in steps if "win" in step]
                 self.assertEqual(win_players, expected)
 
+    def test_check_discard_next_step_win_payload_carries_discard_tile_for_all_winners(self):
+        waiting_hand = [
+            Tile.C1, Tile.C2, Tile.C3,
+            Tile.C4, Tile.C5, Tile.C6,
+            Tile.C7, Tile.C8, Tile.C9,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.B4, Tile.B5, Tile.B6,
+            Tile.W1,
+        ]
+        for discarder in range(4):
+            with self.subTest(discarder=discarder):
+                game = Game()
+                game.turn = discarder
+                for seat in range(4):
+                    if seat != discarder:
+                        game.players[seat].hand.tiles = list(waiting_hand)
+                steps = game.check_discard_next_step(Tile.W1)
+                win_steps = [step["win"] for step in steps if "win" in step]
+                self.assertEqual(
+                    [w["player"] for w in win_steps],
+                    [(discarder + offset) % 4 for offset in (1, 2, 3)],
+                )
+                for win_step in win_steps:
+                    self.assertEqual(win_step["type"], Action.WIN)
+                    self.assertEqual(win_step["tile"], Tile.W1)
+
+    def test_discard_win_step_flow_payload_carries_discard_tile_and_preserves_tiles(self):
+        # P0 discards W1 from a 17-tile hand; only P1 can win on the discard.
+        p0_hand = [
+            Tile.C1, Tile.C1, Tile.C2, Tile.C2,
+            Tile.C3, Tile.C3, Tile.C4, Tile.C4,
+            Tile.C5, Tile.C5, Tile.C6, Tile.C6,
+            Tile.C7, Tile.C7, Tile.C8, Tile.C8,
+            Tile.W1,
+        ]
+        p1_hand = [
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.B4, Tile.B5, Tile.B6,
+            Tile.B7, Tile.B8, Tile.B9,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.D4, Tile.D5, Tile.D6,
+            Tile.W1,
+        ]
+        p2_hand = [
+            Tile.D7, Tile.D7, Tile.D8, Tile.D8,
+            Tile.D9, Tile.D9, Tile.W2, Tile.W2,
+            Tile.W3, Tile.W3, Tile.W4, Tile.W4,
+            Tile.Dragon1, Tile.Dragon1, Tile.Dragon2, Tile.Dragon2,
+        ]
+        p3_hand = [
+            Tile.C9, Tile.C9, Tile.C9,
+            Tile.D7, Tile.D8, Tile.D9,
+            Tile.Dragon3, Tile.Dragon3, Tile.Dragon3, Tile.Dragon3,
+            Tile.W2, Tile.W2, Tile.W3, Tile.W3,
+            Tile.W4, Tile.W4,
+        ]
+        game = _setup_conserved_game({
+            0: p0_hand,
+            1: p1_hand,
+            2: p2_hand,
+            3: p3_hand,
+        })
+        game.turn = 0
+        game.next_step = [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}]
+        wall_before = len(game.board.wall)
+
+        game.step(int(Tile.W1))
+        win_steps = [step["win"] for step in game.next_step if "win" in step]
+        self.assertEqual(len(win_steps), 1)
+        self.assertEqual(win_steps[0]["player"], 1)
+        self.assertEqual(win_steps[0]["type"], Action.WIN)
+        self.assertEqual(win_steps[0]["tile"], Tile.W1)
+
+        game.step(1)
+        self.assertTrue(game.over)
+        self.assertTrue(game.state["win"])
+        self.assertEqual(game.turn, 1)
+        self.assertEqual(game.next_step, [])
+        self.assertEqual(len(game.board.wall), wall_before)
+        self.assertEqual(len(game.board.river), 0)
+        self.assertEqual(len(game.players[1].hand.tiles), 17)
+        self._assert_tile_conservation(game)
+
+    def test_check_draw_next_step_win_payload_carries_explicit_draw_tile_with_hand_tail_fallback(self):
+        game = Game()
+        player = game.players[0]
+        player.hand.tiles = [
+            Tile.C1, Tile.C2, Tile.C3,
+            Tile.C4, Tile.C5, Tile.C6,
+            Tile.C7, Tile.C8, Tile.C9,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.Dragon1, Tile.Dragon1,
+        ]
+        self.assertTrue(player.can_self_win())
+
+        # An explicit draw tile decoupled from the hand tail wins the payload.
+        steps = game.check_draw_next_step(Tile.C1)
+        win_step = next(step["win"] for step in steps if "win" in step)
+        self.assertEqual(win_step["player"], 0)
+        self.assertEqual(win_step["type"], Action.WIN)
+        self.assertEqual(win_step["tile"], Tile.C1)
+        self.assertNotEqual(win_step["tile"], player.hand.tiles[-1])
+
+        # Backward-compatible no-argument call falls back to the hand tail.
+        steps = game.check_draw_next_step()
+        win_step = next(step["win"] for step in steps if "win" in step)
+        self.assertEqual(win_step["tile"], player.hand.tiles[-1])
+        self.assertEqual(win_step["tile"], Tile.Dragon1)
+
+    def test_step_draw_paths_carry_exact_drawn_tile_for_self_draw_win(self):
+        # 1) Normal end-of-turn draw: P0 discards, P1 self-wins on the drawn W1.
+        game = Game()
+        game.players[0].hand.tiles = [
+            Tile.C4, Tile.C5, Tile.C6, Tile.C7, Tile.C8, Tile.C9,
+            Tile.D4, Tile.D5, Tile.D6, Tile.D7, Tile.D8, Tile.D9,
+            Tile.W2, Tile.W2,
+        ]
+        game.players[1].hand.tiles = [
+            Tile.C1, Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+            Tile.C7, Tile.C8, Tile.C9, Tile.B1, Tile.B2, Tile.B3, Tile.W1,
+        ]
+        game.players[2].hand.tiles = [
+            Tile.B4, Tile.B4, Tile.B4, Tile.B4,
+            Tile.D2, Tile.D2, Tile.D2, Tile.D2,
+            Tile.W4, Tile.W4, Tile.W4, Tile.W4,
+            Tile.Dragon1, Tile.Dragon1, Tile.Dragon1, Tile.Dragon1,
+        ]
+        game.players[3].hand.tiles = [
+            Tile.B5, Tile.B5, Tile.B5, Tile.B5,
+            Tile.D3, Tile.D3, Tile.D3, Tile.D3,
+            Tile.W3, Tile.W3, Tile.W3, Tile.W3,
+            Tile.Dragon2, Tile.Dragon2, Tile.Dragon2, Tile.Dragon2,
+        ]
+        game.board.wall = [Tile.B9] * 20 + [Tile.W1]
+        game.turn = 0
+        game.next_step = [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}]
+
+        game.step(int(Tile.W2))
+        self.assertFalse(game.over)
+        self.assertEqual(game.turn, 1)
+        self.assertEqual(game.state["draw"], Tile.W1)
+        win_steps = [step["win"] for step in game.next_step if "win" in step]
+        self.assertEqual(len(win_steps), 1)
+        self.assertEqual(win_steps[0]["player"], 1)
+        self.assertEqual(win_steps[0]["tile"], Tile.W1)
+
+        # 2) Kong replacement draw (_complete_kong_draw): seat 0 wins on the W1 replacement.
+        waiting_13 = [
+            Tile.C2, Tile.C3, Tile.C4,
+            Tile.C5, Tile.C6, Tile.C7,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.W1,
+        ]
+        game_kong = self._setup_conserved_game_with_melds(
+            hands_by_seat={0: [Tile.C1] * 4 + waiting_13},
+            replacement_tiles=[Tile.W1],
+        )
+        game_kong.next_step = game_kong.check_draw_next_step()
+        self.assertEqual(game_kong.next_step[0]["kong"]["type"], Action.CLOSEDKONG)
+        game_kong.step(1)
+        self.assertFalse(game_kong.over)
+        self.assertEqual(game_kong.state["draw"], Tile.W1)
+        win_steps = [step["win"] for step in game_kong.next_step if "win" in step]
+        self.assertEqual(len(win_steps), 1)
+        self.assertEqual(win_steps[0]["player"], 0)
+        self.assertEqual(win_steps[0]["tile"], Tile.W1)
+
+    def test_init_game_self_draw_win_payload_carries_dealt_draw_tile(self):
+        win_hand = [
+            Tile.C1, Tile.C2, Tile.C3,
+            Tile.C4, Tile.C5, Tile.C6,
+            Tile.C7, Tile.C8, Tile.C9,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.B4, Tile.B5, Tile.B6,
+            Tile.W1, Tile.W1,
+        ]
+        game = Game()
+        wall = [Tile.Dragon3] * len(game.board.wall)
+        # deal() pops from the wall tail: seat 0 receives indices 135, 131, ..., 75
+        # (stride 4); the 65th pop (index 71) becomes seat 0's first drawn tile.
+        for index, tile in enumerate(win_hand[:16]):
+            wall[135 - 4 * index] = tile
+        wall[71] = win_hand[16]
+        game.board.wall = wall
+
+        game.init_game()
+
+        self.assertEqual(game.turn, 0)
+        self.assertEqual(len(game.players[0].hand.tiles), 17)
+        win_steps = [step["win"] for step in game.next_step if "win" in step]
+        self.assertEqual(len(win_steps), 1)
+        self.assertEqual(win_steps[0]["player"], 0)
+        self.assertEqual(win_steps[0]["type"], Action.WIN)
+        self.assertEqual(win_steps[0]["tile"], win_hand[16])
+
     def test_multi_winner_turn_order_decline_passes_win_to_next_seat(self):
         # P2 discards W1; P3 and P0 can both win. P3 has priority, declines, and P0 wins.
         p2_hand = [
