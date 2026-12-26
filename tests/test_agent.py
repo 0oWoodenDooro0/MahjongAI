@@ -1,10 +1,12 @@
-"""Unit tests for agent/algorithmAgent.py and agent/agent.py surfaces (issue #56).
+"""Unit tests for agent/algorithmAgent.py and agent/agent.py surfaces (issues #56, #70).
 
-Covers the Agent ABC, AlgorithmAgent scoring/action mapping, RandomAgent,
-ModelAgent construction/action with stub models, the lazy ``_require_ml``
-guard, and the helper/CLI utilities in agent/agent.py. No real TensorFlow or
-Keras import happens here: every ML entry point is exercised through stubs or
-mocks.
+Covers the Agent ABC, AlgorithmAgent tile scoring and action mapping,
+RandomAgent, the lazy ``_require_ml`` guard, and the helper/CLI utilities in
+agent/agent.py (``average``, ``load_np_data``, ``get_train_data_info``,
+``run_agent_in_times``, and ``main``). ModelAgent coverage lives in
+``tests/test_model_agent.py`` and shared test doubles in ``tests/_agent_fakes``.
+No real TensorFlow or Keras import happens here: every ML entry point is
+exercised through stubs or mocks.
 """
 
 import contextlib
@@ -22,35 +24,18 @@ from gymnasium.spaces import Discrete
 from agent import (
     Agent,
     AlgorithmAgent,
-    ModelAgent,
     RandomAgent,
     agent as agent_module,
     average,
     get_train_data_info,
     load_np_data,
     run_agent_in_times,
-    split_data,
 )
 from agent.agent import main
 from agent.algorithmAgent import _accept_mask, _require_ml
 from env import mahjong_v0
 from mahjong import Tile
-
-
-class _FakeDataset:
-    """Minimal stand-in for ``tensorflow.data.Dataset`` used by split_data."""
-
-    def __init__(self, data, labels):
-        self.data = np.asarray(data)
-        self.labels = np.asarray(labels)
-
-    @classmethod
-    def from_tensor_slices(cls, pair):
-        data, labels = pair
-        return cls(data, labels)
-
-    def __len__(self):
-        return len(self.data)
+from tests._agent_fakes import make_action_mask
 
 
 class _RecordingAgent(Agent):
@@ -77,10 +62,9 @@ class AgentAbcTest(unittest.TestCase):
 
 class AcceptMaskTest(unittest.TestCase):
     def test_copies_without_mutating_zeroes_pass_and_preserves_call_bits(self):
-        mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        mask[mahjong_v0.PASS_ACTION] = 1
-        mask[mahjong_v0.PONG_ACTION] = 1
-        mask[mahjong_v0.WIN_ACTION] = 1
+        mask = make_action_mask(
+            mahjong_v0.PASS_ACTION, mahjong_v0.PONG_ACTION, mahjong_v0.WIN_ACTION
+        )
         expected_copy = mask.copy()
 
         result = _accept_mask(mask)
@@ -182,10 +166,7 @@ class AlgorithmAgentActionTest(unittest.TestCase):
     def test_discard_phase_returns_one_hot_over_tile_actions_without_mutating_mask(self):
         hand = [Tile.C2, Tile.C5, Tile.Dragon3]
         dark = [Tile.W1]
-        mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        mask[int(Tile.C2)] = 1
-        mask[int(Tile.C5)] = 1
-        mask[int(Tile.Dragon3)] = 1
+        mask = make_action_mask(Tile.C2, Tile.C5, Tile.Dragon3)
         original_mask = mask.copy()
 
         result = self.policy.action(
@@ -208,9 +189,7 @@ class AlgorithmAgentActionTest(unittest.TestCase):
             mahjong_v0.WIN_ACTION,
         ):
             with self.subTest(call_action=call_action):
-                mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-                mask[call_action] = 1
-                mask[mahjong_v0.PASS_ACTION] = 1
+                mask = make_action_mask(call_action, mahjong_v0.PASS_ACTION)
                 original_mask = mask.copy()
 
                 result = self.policy.action(
@@ -233,11 +212,8 @@ class RandomAgentTest(unittest.TestCase):
         self.policy = RandomAgent()
 
     def test_returns_observation_action_mask_for_discard_and_call_phases(self):
-        discard_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        discard_mask[int(Tile.C1)] = 1
-        call_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        call_mask[mahjong_v0.PONG_ACTION] = 1
-        call_mask[mahjong_v0.PASS_ACTION] = 1
+        discard_mask = make_action_mask(Tile.C1)
+        call_mask = make_action_mask(mahjong_v0.PONG_ACTION, mahjong_v0.PASS_ACTION)
 
         for mask in (discard_mask, call_mask):
             with self.subTest(mask=int(mask.sum())):
@@ -251,11 +227,8 @@ class RandomAgentTest(unittest.TestCase):
         space = Discrete(mahjong_v0.ACTION_SPACE_SIZE)
         space.seed(0)
 
-        discard_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        discard_mask[[int(Tile.C1), int(Tile.C9), mahjong_v0.PASS_ACTION]] = 1
-        call_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        call_mask[mahjong_v0.KONG_ACTION] = 1
-        call_mask[mahjong_v0.PASS_ACTION] = 1
+        discard_mask = make_action_mask(Tile.C1, Tile.C9, mahjong_v0.PASS_ACTION)
+        call_mask = make_action_mask(mahjong_v0.KONG_ACTION, mahjong_v0.PASS_ACTION)
 
         for mask in (discard_mask, call_mask):
             returned = self.policy.action(
@@ -264,89 +237,6 @@ class RandomAgentTest(unittest.TestCase):
             for _ in range(20):
                 sampled = int(space.sample(returned))
                 self.assertEqual(returned[sampled], 1)
-
-
-class _StubModel:
-    def __init__(self, outputs):
-        self._outputs = list(outputs)
-        self.calls = 0
-
-    def predict(self, x, verbose=0):
-        idx = min(self.calls, len(self._outputs) - 1)
-        self.calls += 1
-        return np.asarray(self._outputs[idx], dtype=np.float32).reshape((1, mahjong_v0.NUM_TILE_ACTIONS))
-
-
-def _make_stub_model_agent(outputs) -> tuple[ModelAgent, _StubModel]:
-    stub = _StubModel(outputs)
-    policy = ModelAgent.__new__(ModelAgent)
-    policy.discard_model = stub
-    return policy, stub
-
-
-def _make_discard_observation(legal_tiles: list[Tile]) -> dict[str, np.ndarray]:
-    observation = np.zeros(mahjong_v0.OBSERVATION_SHAPE, dtype=np.int8)
-    action_mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-    for tile in legal_tiles:
-        observation[0, int(tile)] = 1
-        action_mask[int(tile)] = 1
-    return {"observation": observation, "action_mask": action_mask}
-
-
-class ModelAgentTest(unittest.TestCase):
-    def test_init_loads_model_through_require_ml(self):
-        sentinel_model = object()
-        fake_keras = mock.Mock()
-        fake_keras.saving.load_model.return_value = sentinel_model
-
-        with mock.patch(
-            "agent.algorithmAgent._require_ml", return_value=(fake_keras, object())
-        ):
-            policy = ModelAgent("checkpoints/discard.keras")
-
-        fake_keras.saving.load_model.assert_called_once_with("checkpoints/discard.keras")
-        self.assertIs(policy.discard_model, sentinel_model)
-
-    def test_action_selects_highest_scoring_legal_tile(self):
-        scores = np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.float32)
-        scores[int(Tile.C1)] = 0.99  # illegal highest
-        scores[int(Tile.C5)] = 0.75  # legal highest
-        scores[int(Tile.D3)] = 0.10
-        policy, stub = _make_stub_model_agent([scores])
-
-        obs = _make_discard_observation([Tile.C2, Tile.C5, Tile.D3])
-        result = policy.action(agent="player_0", observation_space=obs)
-
-        self.assertEqual(stub.calls, 1)
-        self.assertEqual(result.dtype, np.int8)
-        self.assertEqual(int(np.argmax(result)), int(Tile.C5))
-        self.assertEqual(obs["action_mask"][int(Tile.C5)], 1)
-
-    def test_action_falls_back_to_legal_mask_for_zero_or_non_finite_scores(self):
-        obs = _make_discard_observation([Tile.C2, Tile.C5, Tile.D3])
-        cases = {
-            "all_zero": np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.float32),
-            "all_nan": np.full(mahjong_v0.NUM_TILE_ACTIONS, np.nan, dtype=np.float32),
-            "all_neg_inf": np.full(mahjong_v0.NUM_TILE_ACTIONS, -np.inf, dtype=np.float32),
-        }
-        for name, scores in cases.items():
-            with self.subTest(case=name):
-                policy, _ = _make_stub_model_agent([scores])
-                result = policy.action(agent="player_0", observation_space=obs)
-                np.testing.assert_array_equal(result[: mahjong_v0.NUM_TILE_ACTIONS], obs["action_mask"][: mahjong_v0.NUM_TILE_ACTIONS])
-                np.testing.assert_array_equal(result[mahjong_v0.NUM_TILE_ACTIONS :], np.zeros(mahjong_v0.ACTION_SPACE_SIZE - mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8))
-
-    def test_action_accepts_call_without_invoking_predict(self):
-        mask = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
-        mask[mahjong_v0.PONG_ACTION] = 1
-        mask[mahjong_v0.PASS_ACTION] = 1
-        policy, stub = _make_stub_model_agent([np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.float32)])
-
-        result = policy.action(agent="player_1", observation_space={"action_mask": mask, "observation": np.zeros(mahjong_v0.OBSERVATION_SHAPE, dtype=np.int8)})
-
-        self.assertEqual(stub.calls, 0)
-        self.assertEqual(result[mahjong_v0.PONG_ACTION], 1)
-        self.assertEqual(result[mahjong_v0.PASS_ACTION], 0)
 
 
 class RequireMlTest(unittest.TestCase):
@@ -435,44 +325,6 @@ class LoadNpDataTest(unittest.TestCase):
                     loaded = load_np_data(path, (0,))
                     np.testing.assert_array_equal(loaded, saved)
                     self.assertEqual(loaded.dtype, np.int8)
-
-
-class SplitDataHelperTest(unittest.TestCase):
-    def test_deterministic_seeded_disjoint_partitions_preserve_pairing(self):
-        n = 20
-        data = np.arange(n, dtype=np.int32).reshape(n, 1)
-        labels = data * 10
-
-        def _split(seed):
-            with mock.patch.object(agent_module, "_require_ml", return_value=(None, _FakeDataset)):
-                return split_data(data, labels, test_rate=0.2, validation_rate=0.1, seed=seed)
-
-        train_a, val_a, test_a = _split(3)
-        train_b, val_b, test_b = _split(3)
-        train_c, _, _ = _split(99)
-
-        self.assertEqual((len(train_a), len(val_a), len(test_a)), (14, 2, 4))
-        np.testing.assert_array_equal(train_a.data, train_b.data)
-        np.testing.assert_array_equal(val_a.data, val_b.data)
-        np.testing.assert_array_equal(test_a.data, test_b.data)
-        self.assertFalse(np.array_equal(train_a.data, train_c.data))
-
-        all_ids = np.concatenate([ds.data[:, 0] for ds in (train_a, val_a, test_a)])
-        self.assertEqual(len(all_ids), n)
-        self.assertEqual(set(all_ids.tolist()), set(range(n)))
-        for ds in (train_a, val_a, test_a):
-            np.testing.assert_array_equal(ds.labels, ds.data * 10)
-
-    def test_rejects_length_mismatch_and_invalid_rates(self):
-        with mock.patch.object(agent_module, "_require_ml", return_value=(None, _FakeDataset)):
-            with self.assertRaises(ValueError):
-                split_data(np.zeros((3, 2)), np.zeros((2, 2)))
-            with self.assertRaises(ValueError):
-                split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=0.7, validation_rate=0.5)
-            with self.assertRaises(ValueError):
-                split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=-0.1, validation_rate=0.1)
-            with self.assertRaises(ValueError):
-                split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=float("nan"), validation_rate=0.1)
 
 
 class GetTrainDataInfoTest(unittest.TestCase):
