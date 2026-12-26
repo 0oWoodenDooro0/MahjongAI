@@ -65,7 +65,6 @@ docs/adr/                   # Architecture decision records
 scripts/check.sh            # Canonical lint + test entry point (used by CI)
 scripts/train.py            # End-to-end retraining CLI (local and Google Colab)
 scripts/train_colab.sh      # One-command Google Colab CLI (`colab`) GPU trainer
-notebooks/train_colab.ipynb # Optional browser-based Google Colab notebook
 ```
 
 ## Development setup
@@ -161,7 +160,7 @@ You can also run the module CLI directly from the repository root (`uv run pytho
 For full end-to-end retraining (fresh `(26, 34)` dataset generation → label summary → Keras model
 training with best-checkpoint saving → `ModelAgent` vs. teacher evaluation on disjoint seeds), use
 `scripts/train_colab.sh` via the [`google-colab-cli`](https://pypi.org/project/google-colab-cli/)
-(`colab`) CLI, run `scripts/train.py` locally, or open `notebooks/train_colab.ipynb` in a browser.
+(`colab`) CLI or run `scripts/train.py` locally.
 
 #### Google Colab CLI (recommended)
 
@@ -175,12 +174,19 @@ uv run mahjong-train-colab --episodes 2000 --epochs 50 --batch-size 64
 uv run mahjong-train-colab --gpu A100                  # tries A100 -> L4 -> T4
 uv run mahjong-train-colab --gpu L4 --gpu-fallbacks T4,CPU
 uv run mahjong-train-colab --gpu T4 --no-gpu-fallback
+
+# Resume after an interruption (uploads saved data + checkpoint from --output-dir)
+uv run mahjong-train-colab --output-dir data --seed 42 --reuse-data --resume
+
+# Or attach to an existing live session kept via --keep-session
+uv run mahjong-train-colab --attach --session <session-name> --reuse-data --resume
 ```
 
-You can also invoke `./scripts/train_colab.sh` directly with the same flags. The runner always
-tears down the remote VM on exit (unless `--keep-session` is set) and installs only core
-environment packages plus `--no-deps -e .` so Colab's preinstalled CUDA-enabled TensorFlow/Keras
-stays intact.
+You can also invoke `./scripts/train_colab.sh` directly with the same flags. If training is
+interrupted (`Ctrl+C`) or fails mid-run, the runner automatically rescues any saved
+`discard_model.keras`, `discard_data.npy`, and `discard_labels.npy` into `--output-dir` before
+stopping the remote VM (unless `--keep-session` is set). It installs only core environment packages
+plus `--no-deps -e .` so Colab's preinstalled CUDA-enabled TensorFlow/Keras stays intact.
 
 #### Local training
 
@@ -199,10 +205,3 @@ uv run --extra ml mahjong-train \
   --reuse-data \
   --resume
 ```
-
-#### Browser Colab notebook
-
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/0oWoodenDooro0/MahjongAI/blob/main/notebooks/train_colab.ipynb)
-
-Alternatively, open `notebooks/train_colab.ipynb` on a **T4 / L4 / A100 GPU** runtime and
-optionally mount Google Drive to persist artifacts across sessions.

@@ -223,6 +223,315 @@ class ColabGpuFallbackTest(unittest.TestCase):
         for snippet in inline_snippets:
             ast.parse(snippet, feature_version=(3, 10))
 
+    def test_main_reuse_data_and_resume_validate_missing_local_files_before_provisioning(self):
+        from agent import colab_train
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session") as mock_provision,
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    colab_train.main(["--output-dir", tmp_dir, "--reuse-data"])
+                with self.assertRaises(FileNotFoundError):
+                    colab_train.main(["--output-dir", tmp_dir, "--resume"])
+                mock_provision.assert_not_called()
+
+    def test_main_reuse_data_and_resume_upload_artifacts_and_pass_env_flags(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            (out_dir / "discard_data.npy").write_bytes(b"data")
+            (out_dir / "discard_labels.npy").write_bytes(b"labels")
+            (out_dir / "discard_model.keras").write_bytes(b"model")
+
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--session",
+                        "mahjong-resume-test",
+                        "--output-dir",
+                        tmp_dir,
+                        "--reuse-data",
+                        "--resume",
+                    ]
+                )
+
+        self.assertEqual(rc, 0)
+        setup_idx = next(
+            i for i, cmd in enumerate(calls) if "exec" in cmd and "--env" not in cmd
+        )
+        train_idx = next(
+            i for i, cmd in enumerate(calls) if "exec" in cmd and "--env" in cmd
+        )
+        artifact_uploads = [
+            cmd[-1]
+            for cmd in calls[setup_idx + 1 : train_idx]
+            if "upload" in cmd
+        ]
+        self.assertEqual(
+            artifact_uploads,
+            [
+                "/content/output/discard_data.npy",
+                "/content/output/discard_labels.npy",
+                "/content/output/discard_model.keras",
+            ],
+        )
+        train_cmd = calls[train_idx]
+        self.assertIn("MAHJONG_REUSE_DATA=1", train_cmd)
+        self.assertIn("MAHJONG_RESUME=1", train_cmd)
+
+        # Verify the remote training script itself forwards --reuse-data and --resume.
+        popen_cmds: list[list[str]] = []
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                popen_cmds.append([str(part) for part in cmd])
+                self.stdout = iter(())
+
+            def wait(self) -> int:
+                return 0
+
+        fake_env = {
+            "MAHJONG_AGENT": "algorithm",
+            "MAHJONG_EPISODES": "2000",
+            "MAHJONG_EPOCHS": "50",
+            "MAHJONG_BATCH_SIZE": "64",
+            "MAHJONG_LR": "0.001",
+            "MAHJONG_EVAL_EPISODES": "50",
+            "MAHJONG_SEED": "42",
+            "MAHJONG_MIXED_PRECISION": "1",
+            "MAHJONG_REUSE_DATA": "1",
+            "MAHJONG_RESUME": "1",
+        }
+        with (
+            mock.patch.dict("os.environ", fake_env, clear=False),
+            mock.patch("subprocess.Popen", side_effect=_FakePopen),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            exec(compile(colab_train._REMOTE_TRAIN_SCRIPT, "<colab-train>", "exec"), {})
+
+        self.assertEqual(len(popen_cmds), 1)
+        self.assertIn("--reuse-data", popen_cmds[0])
+        self.assertIn("--resume", popen_cmds[0])
+        self.assertIn("--mixed-precision", popen_cmds[0])
+
+    def test_main_interrupt_during_training_rescues_artifacts_before_stopping(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "exec" in cmd and "--env" in cmd:
+                raise KeyboardInterrupt()
+            if "download" in cmd:
+                remote_path, local_path = cmd[-2], Path(cmd[-1])
+                if remote_path.endswith("discard_model.keras"):
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
+                local_path.write_bytes(f"content:{remote_path}".encode())
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--session",
+                        "mahjong-int-test",
+                        "--output-dir",
+                        tmp_dir,
+                    ]
+                )
+
+            self.assertEqual(rc, 130)
+            self.assertEqual(
+                (out_dir / "discard_data.npy").read_bytes(),
+                b"content:/content/output/discard_data.npy",
+            )
+            self.assertEqual(
+                (out_dir / "discard_labels.npy").read_bytes(),
+                b"content:/content/output/discard_labels.npy",
+            )
+            self.assertFalse((out_dir / "discard_model.keras").exists())
+            self.assertEqual(list(out_dir.glob("*.part")), [])
+
+        download_indices = [i for i, cmd in enumerate(calls) if "download" in cmd]
+        stop_indices = [i for i, cmd in enumerate(calls) if "stop" in cmd]
+        self.assertTrue(download_indices)
+        self.assertEqual(len(stop_indices), 1)
+        self.assertLess(max(download_indices), stop_indices[0])
+        out_text = stdout_buf.getvalue()
+        self.assertIn("--reuse-data", out_text)
+        self.assertNotIn("--resume", out_text)
+
+    def test_main_training_failure_rescues_checkpoint_and_reraises(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "exec" in cmd and "--env" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="OOM")
+            if "download" in cmd:
+                remote_path, local_path = cmd[-2], Path(cmd[-1])
+                local_path.write_bytes(f"saved:{remote_path}".encode())
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(RuntimeError):
+                    colab_train.main(
+                        [
+                            "--session",
+                            "mahjong-fail-rescue",
+                            "--output-dir",
+                            tmp_dir,
+                        ]
+                    )
+
+            self.assertEqual(
+                (out_dir / "discard_model.keras").read_bytes(),
+                b"saved:/content/output/discard_model.keras",
+            )
+            self.assertEqual(
+                (out_dir / "discard_data.npy").read_bytes(),
+                b"saved:/content/output/discard_data.npy",
+            )
+            self.assertEqual(
+                (out_dir / "discard_labels.npy").read_bytes(),
+                b"saved:/content/output/discard_labels.npy",
+            )
+
+        download_indices = [i for i, cmd in enumerate(calls) if "download" in cmd]
+        stop_indices = [i for i, cmd in enumerate(calls) if "stop" in cmd]
+        self.assertEqual(len(download_indices), 3)
+        self.assertEqual(len(stop_indices), 1)
+        self.assertLess(max(download_indices), stop_indices[0])
+        out_text = stdout_buf.getvalue()
+        self.assertIn("--reuse-data", out_text)
+        self.assertIn("--resume", out_text)
+
+    def test_main_attach_requires_session(self):
+        from agent import colab_train
+
+        with self.assertRaises(ValueError):
+            colab_train.main(["--attach"])
+
+    def test_main_attach_reuses_existing_session_without_local_artifacts(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session") as mock_provision,
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--attach",
+                        "--session",
+                        "mahjong-live",
+                        "--output-dir",
+                        tmp_dir,
+                        "--reuse-data",
+                        "--resume",
+                        "--keep-session",
+                    ]
+                )
+
+        self.assertEqual(rc, 0)
+        mock_provision.assert_not_called()
+        uploads = [cmd[-1] for cmd in calls if "upload" in cmd]
+        self.assertEqual(uploads, ["/content/mahjongai.tar.gz"])
+        train_cmd = next(cmd for cmd in calls if "exec" in cmd and "--env" in cmd)
+        self.assertIn("MAHJONG_REUSE_DATA=1", train_cmd)
+        self.assertIn("MAHJONG_RESUME=1", train_cmd)
+        self.assertIn("MAHJONG_MIXED_PRECISION=1", train_cmd)
+        self.assertFalse(any("stop" in cmd for cmd in calls))
+
+    def test_main_attach_stops_session_by_default_and_reports_non_404_rescue_errors(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "exec" in cmd and "--env" in cmd:
+                raise KeyboardInterrupt()
+            if "download" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="[colab] Download failed: HTTP 401 Unauthorized"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session") as mock_provision,
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--attach",
+                        "--session",
+                        "mahjong-live-stop",
+                        "--output-dir",
+                        tmp_dir,
+                        "--reuse-data",
+                        "--resume",
+                    ]
+                )
+
+        self.assertEqual(rc, 130)
+        mock_provision.assert_not_called()
+        self.assertIn("HTTP 401 Unauthorized", stderr_buf.getvalue())
+        self.assertIn(["colab", "stop", "-s", "mahjong-live-stop"], calls)
+
 
 class ProjectScriptsEntryPointTest(unittest.TestCase):
     def test_project_scripts_help_works_without_ml(self):

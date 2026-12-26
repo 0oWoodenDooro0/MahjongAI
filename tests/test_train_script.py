@@ -17,7 +17,6 @@ from env import mahjong_v0
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TRAIN_SCRIPT = REPO_ROOT / "scripts" / "train.py"
 COLAB_CLI_SCRIPT = REPO_ROOT / "scripts" / "train_colab.sh"
-COLAB_NOTEBOOK = REPO_ROOT / "notebooks" / "train_colab.ipynb"
 
 
 class TrainScriptCliSubprocessTest(unittest.TestCase):
@@ -327,26 +326,6 @@ class ColabCliScriptContractTest(unittest.TestCase):
             timeout=30,
         )
         self.assertNotEqual(bad_res.returncode, 0)
-
-
-class ColabNotebookContractTest(unittest.TestCase):
-    def test_colab_notebook_is_valid_nbformat_and_invokes_project_script(self):
-        import json
-
-        self.assertTrue(COLAB_NOTEBOOK.exists(), f"Expected notebook at {COLAB_NOTEBOOK}")
-        nb = json.loads(COLAB_NOTEBOOK.read_text(encoding="utf-8"))
-        self.assertEqual(nb.get("nbformat"), 4)
-        self.assertGreater(len(nb.get("cells", [])), 0)
-
-        code_source = "\n".join(
-            "".join(cell.get("source", []))
-            for cell in nb["cells"]
-            if cell.get("cell_type") == "code"
-        )
-        self.assertIn("scripts/train.py", code_source)
-        self.assertIn("--no-deps", code_source)
-        self.assertIn("0oWoodenDooro0/MahjongAI", code_source)
-        self.assertNotIn(".[ml]", code_source)
 
 
 if __name__ == "__main__":

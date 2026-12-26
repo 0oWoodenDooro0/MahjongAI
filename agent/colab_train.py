@@ -14,6 +14,7 @@ from datetime import datetime
 import math
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -33,12 +34,18 @@ from agent.train_pipeline import (
 DEFAULT_GPU = "L4"
 SUPPORTED_ACCELERATORS = ("H100", "A100", "L4", "G4", "T4", "CPU")
 GPU_DOWNGRADE_LADDER = ("H100", "A100", "L4", "T4")
+_RESCUE_ARTIFACT_FILENAMES = (
+    "discard_model.keras",
+    "discard_data.npy",
+    "discard_labels.npy",
+)
 
 _AUTH_ERROR_PATTERN = re.compile(
     r"\b(?:http\s+40[13]|status(?:\s+code)?\s*[:=]?\s*40[13]|"
     r"unauthorized|forbidden|authentication|credentials|oauth|invalid_grant)\b",
     re.IGNORECASE,
 )
+_NOT_FOUND_PATTERN = re.compile(r"\b(?:404|not found|no such file)\b", re.IGNORECASE)
 
 _REMOTE_SETUP_SCRIPT = """\
 import importlib.util
@@ -52,6 +59,7 @@ repo_dir = Path("/content/MahjongAI")
 if repo_dir.exists():
     shutil.rmtree(repo_dir)
 repo_dir.mkdir(parents=True, exist_ok=True)
+Path("/content/output").mkdir(parents=True, exist_ok=True)
 
 with tarfile.open("/content/mahjongai.tar.gz", "r:gz") as tar:
     if sys.version_info >= (3, 12):
@@ -76,7 +84,8 @@ def run(cmd, cwd=None):
     if rc != 0:
         raise subprocess.CalledProcessError(rc, cmd)
 
-run([sys.executable, "-m", "pip", "install", "-q", "pettingzoo~=1.24.3", "gymnasium~=1.0.0"])
+if any(importlib.util.find_spec(pkg) is None for pkg in ("pettingzoo", "gymnasium")):
+    run([sys.executable, "-m", "pip", "install", "-q", "pettingzoo~=1.24.3", "gymnasium~=1.0.0"])
 if any(importlib.util.find_spec(pkg) is None for pkg in ("tensorflow", "keras")):
     run([sys.executable, "-m", "pip", "install", "-q", "keras~=3.7.0", "tensorflow>=2.18.0"])
 run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(repo_dir)])
@@ -122,6 +131,10 @@ cmd = [
 ]
 if os.environ.get("MAHJONG_MIXED_PRECISION") == "1":
     cmd.append("--mixed-precision")
+if os.environ.get("MAHJONG_REUSE_DATA") == "1":
+    cmd.append("--reuse-data")
+if os.environ.get("MAHJONG_RESUME") == "1":
+    cmd.append("--resume")
 
 print("$", " ".join(cmd), flush=True)
 env = {**os.environ, "PYTHONUNBUFFERED": "1"}
@@ -271,6 +284,92 @@ def _run_checked(cmd: Sequence[str], *, input_text: str | None = None, step_labe
         raise RuntimeError(f"{step_label} failed with exit code {result.returncode}")
 
 
+def _rescue_remote_artifacts(
+    *,
+    colab_prefix: Sequence[str],
+    session: str,
+    local_out: Path,
+) -> list[str]:
+    """Best-effort atomic download of saved model/dataset files before VM teardown."""
+    local_out.mkdir(parents=True, exist_ok=True)
+    rescued: list[str] = []
+    print(
+        f"[train-colab] Attempting to rescue saved artifacts from /content/output -> {local_out}/...",
+        flush=True,
+    )
+    for filename in _RESCUE_ARTIFACT_FILENAMES:
+        remote_path = f"/content/output/{filename}"
+        target_path = local_out / filename
+        part_path = local_out / f".{filename}.part"
+        try:
+            result = subprocess.run(
+                [*colab_prefix, "download", "-s", session, remote_path, str(part_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode == 0 and part_path.exists():
+                part_path.replace(target_path)
+                rescued.append(filename)
+                print(f"[train-colab] Rescued {remote_path} -> {target_path}", flush=True)
+            else:
+                part_path.unlink(missing_ok=True)
+                detail = f"{result.stderr}\n{result.stdout}".strip()
+                if not detail or _NOT_FOUND_PATTERN.search(detail):
+                    print(
+                        f"[train-colab] Skipped {filename} (not yet saved on remote VM).",
+                        flush=True,
+                    )
+                else:
+                    summary = detail.splitlines()[-1].strip()
+                    print(
+                        f"[train-colab] Warning: could not rescue {filename} "
+                        f"(exit code {result.returncode}): {summary}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        except Exception as exc:
+            part_path.unlink(missing_ok=True)
+            print(
+                f"[train-colab] Warning: failed to rescue {filename}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+    return rescued
+
+
+def _print_resume_hint(
+    *,
+    rescued: Sequence[str],
+    output_dir: Path,
+    seed: int,
+    session: str,
+    keep_session: bool,
+) -> None:
+    rescued_set = set(rescued)
+    has_data = {"discard_data.npy", "discard_labels.npy"}.issubset(rescued_set)
+    has_model = "discard_model.keras" in rescued_set
+    if not has_data and not has_model:
+        print(
+            "[train-colab] No resumable artifacts were saved on the remote VM before interruption.",
+            flush=True,
+        )
+        return
+
+    cmd_parts = [
+        "uv run mahjong-train-colab",
+        f"--output-dir {shlex.quote(str(output_dir))}",
+        f"--seed {seed}",
+    ]
+    if keep_session:
+        cmd_parts.append(f"--attach --session {shlex.quote(session)} --keep-session")
+    if has_data:
+        cmd_parts.append("--reuse-data")
+    if has_model:
+        cmd_parts.append("--resume")
+    print(f"[train-colab] To continue later, run:\n  {' '.join(cmd_parts)}", flush=True)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -300,6 +399,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--session",
         default=None,
         help="Colab session name (default: mahjong-train-<timestamp>).",
+    )
+    parser.add_argument(
+        "--attach",
+        action="store_true",
+        help=(
+            "Attach to an existing running Colab --session instead of provisioning a new VM. "
+            "When paired with --reuse-data/--resume, reuses artifacts already in remote /content/output."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -350,6 +457,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Base random seed (default: {DEFAULT_SPLIT_SEED}).",
     )
     parser.add_argument(
+        "--reuse-data",
+        action="store_true",
+        help="Reuse existing discard_data.npy and discard_labels.npy (uploaded from --output-dir).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume training from an existing discard_model.keras checkpoint (uploaded from --output-dir).",
+    )
+    parser.add_argument(
         "--no-mixed-precision",
         action="store_true",
         help="Disable --mixed-precision on GPU.",
@@ -374,6 +491,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> list[str]:
+    if args.attach and not args.session:
+        raise ValueError("--attach requires --session <name>")
     if args.episodes <= 0:
         raise ValueError(f"--episodes must be > 0, got {args.episodes}")
     if args.epochs <= 0:
@@ -409,11 +528,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     session = args.session or f"mahjong-train-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     local_out = args.output_dir.resolve()
 
+    upload_artifacts: list[tuple[Path, str]] = []
+    if not args.attach:
+        if args.reuse_data:
+            for filename in ("discard_data.npy", "discard_labels.npy"):
+                upload_artifacts.append((local_out / filename, f"/content/output/{filename}"))
+        if args.resume:
+            upload_artifacts.append(
+                (local_out / "discard_model.keras", "/content/output/discard_model.keras")
+            )
+        missing_local = [
+            str(local_path) for local_path, _ in upload_artifacts if not local_path.is_file()
+        ]
+        if missing_local:
+            raise FileNotFoundError(
+                "Required local artifact(s) not found for --reuse-data/--resume: "
+                + ", ".join(missing_local)
+            )
+
     colab_prefix = ["colab"]
     if args.auth is not None:
         colab_prefix.extend(["--auth", args.auth])
 
-    session_created = False
+    session_active = False
+    training_started = False
+
+    def _rescue_if_needed() -> None:
+        if session_active and training_started:
+            rescued = _rescue_remote_artifacts(
+                colab_prefix=colab_prefix,
+                session=session,
+                local_out=local_out,
+            )
+            _print_resume_hint(
+                rescued=rescued,
+                output_dir=args.output_dir,
+                seed=args.seed,
+                session=session,
+                keep_session=args.keep_session,
+            )
 
     def _handle_signal(signum, _frame):
         raise KeyboardInterrupt(f"Received signal {signum}")
@@ -426,12 +579,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[train-colab] Packaging local repository -> {tarball}", flush=True)
             _package_repo(repo_root, tarball)
 
-            allocated_accel = provision_session(
-                colab_prefix=colab_prefix,
-                session=session,
-                gpu_chain=gpu_chain,
-            )
-            session_created = True
+            if args.attach:
+                print(
+                    f"[train-colab] Attaching to existing Colab session '{session}'...",
+                    flush=True,
+                )
+                allocated_accel = "attached"
+                session_active = True
+            else:
+                allocated_accel = provision_session(
+                    colab_prefix=colab_prefix,
+                    session=session,
+                    gpu_chain=gpu_chain,
+                )
+                session_active = True
 
             print("[train-colab] Uploading source archive to /content/mahjongai.tar.gz...", flush=True)
             _run_checked(
@@ -446,11 +607,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 step_label="Remote environment setup",
             )
 
+            for local_path, remote_path in upload_artifacts:
+                print(f"[train-colab] Uploading {local_path} -> {remote_path}...", flush=True)
+                _run_checked(
+                    [*colab_prefix, "upload", "-s", session, str(local_path), remote_path],
+                    step_label=f"Upload {local_path.name}",
+                )
+
             use_mixed_precision = "0" if (args.no_mixed_precision or allocated_accel == "CPU") else "1"
             print(
                 f"[train-colab] Running MahjongAI training on Colab ({allocated_accel})...",
                 flush=True,
             )
+            training_started = True
             _run_checked(
                 [
                     *colab_prefix,
@@ -475,10 +644,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"MAHJONG_SEED={args.seed}",
                     "--env",
                     f"MAHJONG_MIXED_PRECISION={use_mixed_precision}",
+                    "--env",
+                    f"MAHJONG_REUSE_DATA={'1' if args.reuse_data else '0'}",
+                    "--env",
+                    f"MAHJONG_RESUME={'1' if args.resume else '0'}",
                 ],
                 input_text=_REMOTE_TRAIN_SCRIPT,
                 step_label="Remote training",
             )
+            training_started = False
 
             local_out.mkdir(parents=True, exist_ok=True)
             local_model = local_out / "discard_model.keras"
@@ -512,9 +686,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             print(f"[train-colab] Done! Trained model saved to: {local_model}", flush=True)
             return 0
+    except KeyboardInterrupt:
+        print("\n[train-colab] Interrupted by user.", flush=True)
+        _rescue_if_needed()
+        return 130
+    except RuntimeError:
+        _rescue_if_needed()
+        raise
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
-        if session_created and not args.keep_session:
+        if session_active and not args.keep_session:
             print(f"[train-colab] Stopping Colab session '{session}'...", flush=True)
             stop_result = subprocess.run(
                 [*colab_prefix, "stop", "-s", session],
@@ -527,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
-        elif session_created:
+        elif session_active:
             print(
                 f"[train-colab] Keeping Colab session '{session}' alive (--keep-session). "
                 f"Stop it later with: colab stop -s {session}",
