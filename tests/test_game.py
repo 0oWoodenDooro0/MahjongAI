@@ -399,3 +399,394 @@ class TestGame(TestCase):
         self.assertEqual(game.state["player"], "Player 0")
         self.assertEqual(game.state["hand"], sorted(game.players[0].hand.tiles))
         self._assert_tile_conservation(game)
+
+    def _setup_conserved_game_with_melds(
+        self,
+        hands_by_seat: dict[int, list[Tile]],
+        melds_by_seat: dict[int, list[TripletMeld]] | None = None,
+        replacement_tiles: list[Tile] | None = None,
+        wall_size: int | None = None,
+    ) -> Game:
+        """Create a conserved 136-tile game with optional pre-existing melds,
+        deterministic replacement tiles at wall[0:], and optional exact wall size."""
+        melds_by_seat = melds_by_seat or {}
+        replacement_tiles = replacement_tiles or []
+        game = Game()
+        remaining: list[Tile] = [tile for tile in Tile for _ in range(4)]
+
+        for seat, melds in melds_by_seat.items():
+            for meld in melds:
+                for tile in meld.tiles:
+                    remaining.remove(tile)
+                game.players[seat].declaration.call(meld)
+
+        for seat, tiles in hands_by_seat.items():
+            for tile in tiles:
+                remaining.remove(tile)
+            game.players[seat].hand.tiles = list(tiles)
+
+        for tile in replacement_tiles:
+            remaining.remove(tile)
+
+        for seat in range(len(game.players)):
+            if seat not in hands_by_seat:
+                needed = 16 - 3 * len(game.players[seat].declaration.melds)
+                game.players[seat].hand.tiles = [remaining.pop() for _ in range(needed)]
+
+        wall = list(replacement_tiles) + remaining
+        river: list[Tile] = []
+        if wall_size is not None:
+            excess = len(wall) - wall_size
+            self.assertGreaterEqual(excess, 0)
+            river = wall[wall_size:]
+            wall = wall[:wall_size]
+
+        game.board.wall = wall
+        game.board.river = river
+        return game
+
+    def test_kong_replacement_draw_records_draw_and_preserves_tiles(self):
+        # 1) CLOSEDKONG
+        game_closed = self._setup_conserved_game_with_melds(
+            hands_by_seat={
+                0: [
+                    Tile.C1, Tile.C1, Tile.C1, Tile.C1,
+                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                    Tile.C7, Tile.C8, Tile.C9,
+                    Tile.B1, Tile.B2, Tile.B3, Tile.B4, Tile.B5,
+                ],
+            },
+            replacement_tiles=[Tile.W4],
+        )
+        game_closed.next_step = game_closed.check_draw_next_step()
+        wall_before = len(game_closed.board.wall)
+        self.assertEqual(game_closed.next_step[0]["kong"]["type"], Action.CLOSEDKONG)
+
+        game_closed.step(1)
+        self.assertFalse(game_closed.over)
+        self.assertEqual(game_closed.state["draw"], Tile.W4)
+        self.assertEqual(len(game_closed.board.wall), wall_before - 1)
+        self.assertIn(Tile.W4, game_closed.players[0].hand.tiles)
+        self.assertEqual(game_closed.state["hand"], sorted(game_closed.players[0].hand.tiles))
+        self.assertEqual(game_closed.next_step[0]["discard"]["type"], Action.DISCARD)
+        self._assert_tile_conservation(game_closed)
+
+        # 2) ADDKONG
+        game_add = self._setup_conserved_game_with_melds(
+            hands_by_seat={
+                0: [
+                    Tile.C1,
+                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                    Tile.C7, Tile.C8, Tile.C9,
+                    Tile.B1, Tile.B2, Tile.B3, Tile.B4, Tile.B5,
+                ],
+            },
+            melds_by_seat={0: [TripletMeld((Tile.C1, Tile.C1, Tile.C1))]},
+            replacement_tiles=[Tile.W4],
+        )
+        game_add.next_step = game_add.check_draw_next_step()
+        wall_before = len(game_add.board.wall)
+        self.assertEqual(game_add.next_step[0]["kong"]["type"], Action.ADDKONG)
+
+        game_add.step(1)
+        self.assertFalse(game_add.over)
+        self.assertEqual(game_add.state["draw"], Tile.W4)
+        self.assertEqual(len(game_add.board.wall), wall_before - 1)
+        self.assertIn(Tile.W4, game_add.players[0].hand.tiles)
+        self.assertEqual(game_add.state["hand"], sorted(game_add.players[0].hand.tiles))
+        self.assertEqual(game_add.next_step[0]["discard"]["type"], Action.DISCARD)
+        self._assert_tile_conservation(game_add)
+
+        # 3) Discard KONG (明槓)
+        game_open = self._setup_conserved_game_with_melds(
+            hands_by_seat={
+                0: [
+                    Tile.C1,
+                    Tile.D1, Tile.D2, Tile.D3, Tile.D4, Tile.D5, Tile.D6,
+                    Tile.D7, Tile.D8, Tile.D9, Tile.W1, Tile.W1,
+                    Tile.W2, Tile.W2, Tile.W3, Tile.W3, Tile.Dragon1,
+                ],
+                2: [
+                    Tile.C1, Tile.C1, Tile.C1,
+                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                    Tile.C7, Tile.C8, Tile.C9,
+                    Tile.B1, Tile.B2, Tile.B3, Tile.B4, Tile.B5,
+                ],
+            },
+            replacement_tiles=[Tile.W4],
+        )
+        game_open.turn = 0
+        game_open.next_step = [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}]
+        game_open.step(int(Tile.C1))
+        wall_before = len(game_open.board.wall)
+        self.assertEqual(game_open.next_step[0]["kong"]["type"], Action.KONG)
+        self.assertEqual(game_open.next_step[0]["kong"]["player"], 2)
+
+        game_open.step(1)
+        self.assertFalse(game_open.over)
+        self.assertEqual(game_open.turn, 2)
+        self.assertEqual(game_open.state["draw"], Tile.W4)
+        self.assertEqual(len(game_open.board.wall), wall_before - 1)
+        self.assertIn(Tile.W4, game_open.players[2].hand.tiles)
+        self.assertEqual(game_open.state["hand"], sorted(game_open.players[2].hand.tiles))
+        self.assertEqual(game_open.next_step[0]["discard"]["type"], Action.DISCARD)
+        self._assert_tile_conservation(game_open)
+
+    def test_win_after_kong_offered_accept_and_decline(self):
+        # Winning 13-tile base hand waiting on W1 after kong (4 melds + pair W1)
+        waiting_13 = [
+            Tile.C2, Tile.C3, Tile.C4,
+            Tile.C5, Tile.C6, Tile.C7,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.W1,
+        ]
+        # Test across CLOSEDKONG, ADDKONG, and KONG (both accept and decline WIN)
+        for kong_kind in ("closed", "add", "open"):
+            for accept_win in (True, False):
+                with self.subTest(kong_kind=kong_kind, accept_win=accept_win):
+                    if kong_kind == "closed":
+                        game = self._setup_conserved_game_with_melds(
+                            hands_by_seat={0: [Tile.C1] * 4 + waiting_13},
+                            replacement_tiles=[Tile.W1],
+                        )
+                        game.next_step = game.check_draw_next_step()
+                        kong_seat = 0
+                    elif kong_kind == "add":
+                        game = self._setup_conserved_game_with_melds(
+                            hands_by_seat={0: [Tile.C1] + waiting_13},
+                            melds_by_seat={0: [TripletMeld((Tile.C1, Tile.C1, Tile.C1))]},
+                            replacement_tiles=[Tile.W1],
+                        )
+                        game.next_step = game.check_draw_next_step()
+                        kong_seat = 0
+                    else:
+                        game = self._setup_conserved_game_with_melds(
+                            hands_by_seat={
+                                0: [
+                                    Tile.C1,
+                                    Tile.B4, Tile.B5, Tile.B6, Tile.B7, Tile.B8, Tile.B9,
+                                    Tile.D4, Tile.D5, Tile.D6, Tile.D7, Tile.D8, Tile.D9,
+                                    Tile.W2, Tile.W2, Tile.W3, Tile.W3,
+                                ],
+                                2: [Tile.C1] * 3 + waiting_13,
+                            },
+                            replacement_tiles=[Tile.W1],
+                        )
+                        game.turn = 0
+                        game.next_step = [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}]
+                        game.step(int(Tile.C1))
+                        kong_seat = 2
+
+                    # Accept the kong
+                    game.step(1)
+                    self.assertFalse(game.over)
+                    self.assertEqual(game.state["draw"], Tile.W1)
+                    self.assertEqual(game.next_step[0]["win"]["type"], Action.WIN)
+                    self.assertEqual(game.next_step[0]["win"]["player"], kong_seat)
+                    self.assertEqual(game.next_step[-1]["discard"]["type"], Action.DISCARD)
+
+                    wall_after_kong = len(game.board.wall)
+                    if accept_win:
+                        game.step(1)
+                        self.assertTrue(game.over)
+                        self.assertTrue(game.state["win"])
+                        self.assertEqual(game.turn, kong_seat)
+                        self.assertEqual(game.next_step, [])
+                        self.assertEqual(len(game.board.wall), wall_after_kong)
+                    else:
+                        game.step(0)
+                        self.assertFalse(game.over)
+                        self.assertEqual(len(game.board.wall), wall_after_kong)
+                        self.assertEqual(
+                            game.next_step,
+                            [{"discard": {"player": kong_seat, "tile": None, "type": Action.DISCARD}}],
+                        )
+                    self._assert_tile_conservation(game)
+
+    def test_chained_kongs_offered_after_replacement_draw(self):
+        # P0 has 4x C1 (CLOSEDKONG) and 3x C2; replacement tile 1 is C2 (enables second CLOSEDKONG),
+        # replacement tile 2 is W1 (completes winning hand after chained kong).
+        game = self._setup_conserved_game_with_melds(
+            hands_by_seat={
+                0: [
+                    Tile.C1, Tile.C1, Tile.C1, Tile.C1,
+                    Tile.C2, Tile.C2, Tile.C2,
+                    Tile.B1, Tile.B2, Tile.B3,
+                    Tile.D1, Tile.D2, Tile.D3,
+                    Tile.D4, Tile.D5, Tile.D6,
+                    Tile.W1,
+                ],
+            },
+            replacement_tiles=[Tile.C2, Tile.W1],
+        )
+        game.next_step = game.check_draw_next_step()
+        self.assertEqual(game.next_step[0]["kong"]["type"], Action.CLOSEDKONG)
+
+        # First CLOSEDKONG (C1) -> draws C2 -> offers second CLOSEDKONG (C2)
+        game.step(1)
+        self.assertEqual(game.state["draw"], Tile.C2)
+        self.assertEqual(game.next_step[0]["kong"]["type"], Action.CLOSEDKONG)
+        self.assertEqual(game.next_step[0]["kong"]["tile"].tiles, (Tile.C2, Tile.C2, Tile.C2, Tile.C2))
+
+        # Second CLOSEDKONG (C2) -> draws W1 -> offers WIN (槓上開花)
+        game.step(1)
+        self.assertEqual(game.state["draw"], Tile.W1)
+        self.assertEqual(len(game.players[0].declaration.melds), 2)
+        self.assertEqual(game.next_step[0]["win"]["type"], Action.WIN)
+
+        game.step(1)
+        self.assertTrue(game.over)
+        self.assertTrue(game.state["win"])
+        self._assert_tile_conservation(game)
+
+        # Also verify chained KONG -> ADDKONG -> DISCARD
+        game_add = self._setup_conserved_game_with_melds(
+            hands_by_seat={
+                0: [
+                    Tile.C1,
+                    Tile.B4, Tile.B5, Tile.B6, Tile.B7, Tile.B8, Tile.B9,
+                    Tile.D4, Tile.D5, Tile.D6, Tile.D7, Tile.D8, Tile.D9,
+                    Tile.W2, Tile.W2, Tile.W3, Tile.W3,
+                ],
+                2: [
+                    Tile.C1, Tile.C1, Tile.C1,
+                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                    Tile.C7, Tile.C8, Tile.C9,
+                    Tile.B1, Tile.B2,
+                ],
+            },
+            melds_by_seat={2: [TripletMeld((Tile.D1, Tile.D1, Tile.D1))]},
+            replacement_tiles=[Tile.D1, Tile.W4],
+        )
+        game_add.turn = 0
+        game_add.next_step = [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}]
+        game_add.step(int(Tile.C1))
+        self.assertEqual(game_add.next_step[0]["kong"]["type"], Action.KONG)
+
+        # P2 accepts KONG (C1) -> draws D1 -> offers ADDKONG (D1)
+        game_add.step(1)
+        self.assertEqual(game_add.turn, 2)
+        self.assertEqual(game_add.state["draw"], Tile.D1)
+        self.assertEqual(game_add.next_step[0]["kong"]["type"], Action.ADDKONG)
+        self.assertEqual(game_add.next_step[0]["kong"]["tile"], Tile.D1)
+
+        # P2 accepts ADDKONG (D1) -> draws W4 -> offers DISCARD
+        game_add.step(1)
+        self.assertEqual(game_add.state["draw"], Tile.W4)
+        self.assertEqual(game_add.next_step, [{"discard": {"player": 2, "tile": None, "type": Action.DISCARD}}])
+        self._assert_tile_conservation(game_add)
+
+    def test_kong_wall_exhaustion_ends_game_cleanly(self):
+        for kong_kind in ("closed", "add", "open"):
+            for wall_size in (16, 0):
+                with self.subTest(kong_kind=kong_kind, wall_size=wall_size):
+                    if kong_kind == "closed":
+                        game = self._setup_conserved_game_with_melds(
+                            hands_by_seat={
+                                0: [
+                                    Tile.C1, Tile.C1, Tile.C1, Tile.C1,
+                                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                                    Tile.C7, Tile.C8, Tile.C9,
+                                    Tile.B1, Tile.B2, Tile.B3, Tile.B4, Tile.B5,
+                                ],
+                            },
+                            wall_size=wall_size,
+                        )
+                        game.next_step = game.check_draw_next_step()
+                        kong_seat = 0
+                    elif kong_kind == "add":
+                        game = self._setup_conserved_game_with_melds(
+                            hands_by_seat={
+                                0: [
+                                    Tile.C1,
+                                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                                    Tile.C7, Tile.C8, Tile.C9,
+                                    Tile.B1, Tile.B2, Tile.B3, Tile.B4, Tile.B5,
+                                ],
+                            },
+                            melds_by_seat={0: [TripletMeld((Tile.C1, Tile.C1, Tile.C1))]},
+                            wall_size=wall_size,
+                        )
+                        game.next_step = game.check_draw_next_step()
+                        kong_seat = 0
+                    else:
+                        game = self._setup_conserved_game_with_melds(
+                            hands_by_seat={
+                                0: [
+                                    Tile.C1,
+                                    Tile.D1, Tile.D2, Tile.D3, Tile.D4, Tile.D5, Tile.D6,
+                                    Tile.D7, Tile.D8, Tile.D9, Tile.W1, Tile.W1,
+                                    Tile.W2, Tile.W2, Tile.W3, Tile.W3, Tile.Dragon1,
+                                ],
+                                2: [
+                                    Tile.C1, Tile.C1, Tile.C1,
+                                    Tile.C2, Tile.C3, Tile.C4, Tile.C5, Tile.C6,
+                                    Tile.C7, Tile.C8, Tile.C9,
+                                    Tile.B1, Tile.B2, Tile.B3, Tile.B4, Tile.B5,
+                                ],
+                            },
+                            wall_size=wall_size,
+                        )
+                        game.turn = 0
+                        game.next_step = [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}]
+                        game.step(int(Tile.C1))
+                        kong_seat = 2
+
+                    game.step(1)
+                    self.assertTrue(game.over)
+                    self.assertEqual(game.next_step, [])
+                    self.assertIsNone(game.state["draw"])
+                    self.assertEqual(len(game.board.wall), wall_size)
+                    self.assertEqual(game.turn, kong_seat)
+                    self.assertEqual(game.state["hand"], sorted(game.players[kong_seat].hand.tiles))
+                    self._assert_tile_conservation(game)
+
+    def test_multiple_closed_kongs_queued_decline_and_accept(self):
+        hand_with_two_quads = [
+            Tile.C1, Tile.C1, Tile.C1, Tile.C1,
+            Tile.C2, Tile.C2, Tile.C2, Tile.C2,
+            Tile.B1, Tile.B2, Tile.B3,
+            Tile.D1, Tile.D2, Tile.D3,
+            Tile.W1, Tile.W2, Tile.W3,
+        ]
+        # Case 1: Decline both closed kongs -> transitions to DISCARD without drawing
+        game1 = self._setup_conserved_game_with_melds(hands_by_seat={0: hand_with_two_quads})
+        game1.next_step = game1.check_draw_next_step()
+        wall_before = len(game1.board.wall)
+
+        self.assertEqual(len(game1.next_step), 3)
+        self.assertEqual(game1.next_step[0]["kong"]["type"], Action.CLOSEDKONG)
+        self.assertEqual(game1.next_step[0]["kong"]["tile"].tiles, (Tile.C1, Tile.C1, Tile.C1, Tile.C1))
+        self.assertEqual(game1.next_step[1]["kong"]["type"], Action.CLOSEDKONG)
+        self.assertEqual(game1.next_step[1]["kong"]["tile"].tiles, (Tile.C2, Tile.C2, Tile.C2, Tile.C2))
+        self.assertEqual(game1.next_step[2]["discard"]["type"], Action.DISCARD)
+
+        game1.step(0)
+        self.assertEqual(len(game1.board.wall), wall_before)
+        self.assertEqual(game1.next_step[0]["kong"]["tile"].tiles, (Tile.C2, Tile.C2, Tile.C2, Tile.C2))
+
+        game1.step(0)
+        self.assertEqual(len(game1.board.wall), wall_before)
+        self.assertEqual(
+            game1.next_step,
+            [{"discard": {"player": 0, "tile": None, "type": Action.DISCARD}}],
+        )
+
+        # Case 2: Decline first (C1), accept second (C2) -> draws replacement tile and re-offers C1 before DISCARD
+        game2 = self._setup_conserved_game_with_melds(
+            hands_by_seat={0: hand_with_two_quads},
+            replacement_tiles=[Tile.W4],
+        )
+        game2.next_step = game2.check_draw_next_step()
+        game2.step(0)  # decline C1
+        game2.step(1)  # accept C2
+
+        self.assertFalse(game2.over)
+        self.assertEqual(game2.state["draw"], Tile.W4)
+        self.assertEqual(len(game2.players[0].declaration.melds), 1)
+        self.assertEqual(game2.players[0].declaration.melds[0].tiles, (Tile.C2, Tile.C2, Tile.C2, Tile.C2))
+        self.assertEqual(game2.next_step[0]["kong"]["type"], Action.CLOSEDKONG)
+        self.assertEqual(game2.next_step[0]["kong"]["tile"].tiles, (Tile.C1, Tile.C1, Tile.C1, Tile.C1))
+        self.assertEqual(game2.next_step[-1]["discard"]["type"], Action.DISCARD)
+        self._assert_tile_conservation(game2)

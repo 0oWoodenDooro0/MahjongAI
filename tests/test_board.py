@@ -13,6 +13,21 @@ class TestBoard(TestCase):
         board.wall = [Tile.D3]
         self.assertIsNone(board.draw())
 
+    def test_draw_replacement(self):
+        board = Board()
+        expected = board.wall[0]
+        drawn = board.draw_replacement()
+        self.assertEqual(drawn, expected)
+        self.assertEqual(len(board.wall), 135)
+
+        board.wall = [Tile.D3] * 16
+        self.assertIsNone(board.draw_replacement())
+        self.assertEqual(len(board.wall), 16)
+
+        board.wall = []
+        self.assertIsNone(board.draw_replacement())
+        self.assertEqual(len(board.wall), 0)
+
     def test_discard_to_river(self):
         board = Board()
         board.discard_to_river(Tile.B1)
