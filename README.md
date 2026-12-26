@@ -57,12 +57,15 @@ policy learning can be measured against, following the design decisions recorded
 ## Repository layout
 
 ```
-mahjong/          # Pure game logic: Tile, Hand, Meld, Declaration, Board, Game
-env/              # PettingZoo AECEnv: env/mahjong_v0.py (+ env/mahjong/mahjong.py)
-agent/            # Policies: RandomAgent, AlgorithmAgent, ModelAgent, training pipeline
-tests/            # unittest suite (game invariants, env contract, packaging)
-docs/adr/         # Architecture decision records
-scripts/check.sh  # Canonical lint + test entry point (used by CI)
+mahjong/                    # Pure game logic: Tile, Hand, Meld, Declaration, Board, Game
+env/                        # PettingZoo AECEnv: env/mahjong_v0.py (+ env/mahjong/mahjong.py)
+agent/                      # Policies: RandomAgent, AlgorithmAgent, ModelAgent, training pipeline
+tests/                      # unittest suite (game invariants, env contract, packaging)
+docs/adr/                   # Architecture decision records
+scripts/check.sh            # Canonical lint + test entry point (used by CI)
+scripts/train.py            # End-to-end retraining CLI (local and Google Colab)
+scripts/train_colab.sh      # One-command Google Colab CLI (`colab`) GPU trainer
+notebooks/train_colab.ipynb # Optional browser-based Google Colab notebook
 ```
 
 ## Development setup
@@ -152,3 +155,54 @@ You can also run the module CLI directly from the repository root (`uv run pytho
 
 `run_agent_in_times` prints win counts and average move counts (winning vs. non-winning episodes);
 `get_train_data_info` summarizes the label distribution of a generated dataset.
+
+### Retraining with `scripts/train.py` and Google Colab
+
+For full end-to-end retraining (fresh `(26, 34)` dataset generation → label summary → Keras model
+training with best-checkpoint saving → `ModelAgent` vs. teacher evaluation on disjoint seeds), use
+`scripts/train_colab.sh` via the [`google-colab-cli`](https://pypi.org/project/google-colab-cli/)
+(`colab`) CLI, run `scripts/train.py` locally, or open `notebooks/train_colab.ipynb` in a browser.
+
+#### Google Colab CLI (recommended)
+
+Requires [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`uv tool install google-colab-cli`):
+
+```bash
+# Default GPU is L4 with automatic downgrade along H100 -> A100 -> L4 -> T4 if unavailable
+uv run mahjong-train-colab --episodes 2000 --epochs 50 --batch-size 64
+
+# Or pick a preferred GPU / custom fallback chain / disable fallback
+uv run mahjong-train-colab --gpu A100                  # tries A100 -> L4 -> T4
+uv run mahjong-train-colab --gpu L4 --gpu-fallbacks T4,CPU
+uv run mahjong-train-colab --gpu T4 --no-gpu-fallback
+```
+
+You can also invoke `./scripts/train_colab.sh` directly with the same flags. The runner always
+tears down the remote VM on exit (unless `--keep-session` is set) and installs only core
+environment packages plus `--no-deps -e .` so Colab's preinstalled CUDA-enabled TensorFlow/Keras
+stays intact.
+
+#### Local training
+
+```bash
+# Local end-to-end retrain (requires the [ml] extra; also available as scripts/train.py)
+uv run --extra ml mahjong-train \
+  --output-dir data/run1 \
+  --episodes 2000 \
+  --epochs 50 \
+  --batch-size 64 \
+  --mixed-precision
+
+# Resume after an interruption using saved data and checkpoint
+uv run --extra ml mahjong-train \
+  --output-dir data/run1 \
+  --reuse-data \
+  --resume
+```
+
+#### Browser Colab notebook
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/0oWoodenDooro0/MahjongAI/blob/main/notebooks/train_colab.ipynb)
+
+Alternatively, open `notebooks/train_colab.ipynb` on a **T4 / L4 / A100 GPU** runtime and
+optionally mount Google Drive to persist artifacts across sessions.

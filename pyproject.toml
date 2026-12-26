@@ -20,6 +20,10 @@ ml = [
   "tensorflow>=2.18.0",
 ]
 
+[project.scripts]
+mahjong-train = "agent.train_pipeline:main"
+mahjong-train-colab = "agent.colab_train:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["mahjong", "env", "agent"]
 
