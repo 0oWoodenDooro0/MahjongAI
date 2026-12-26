@@ -127,25 +127,28 @@ from agent import (
 # 1. Generate discard demonstrations with a non-ML policy (no [ml] extra needed)
 make_train_data(
     AlgorithmAgent(),
-    data_path="discard_data.npy",
-    labels_path="discard_labels.npy",
+    data_path="data/discard_data.npy",
+    labels_path="data/discard_labels.npy",
     times=100,
 )
 
 # 2. Train the discard model (needs keras/tensorflow from the [ml] extra)
-#    Note: train() persists its Keras checkpoint at ../data/discard_model.keras and writes
-#    TensorBoard logs under ../data/logs, both relative to the current working directory.
+#    Paths default under data/ and create parent directories automatically.
 train(
-    data_path="discard_data.npy",
-    labels_path="discard_labels.npy",
+    data_path="data/discard_data.npy",
+    labels_path="data/discard_labels.npy",
+    model_path="data/discard_model.keras",
+    log_dir="data/logs",
     lr=0.001,
     epochs=1,
     batch_size=32,
 )
 
 # 3. Evaluate the trained model over episodes
-run_agent_in_times(ModelAgent(discard_path="../data/discard_model.keras"), times=10)
+run_agent_in_times(ModelAgent(discard_path="data/discard_model.keras"), times=10)
 ```
+
+You can also run the module CLI directly from the repository root (`uv run python -m agent.agent --help`).
 
 `run_agent_in_times` prints win counts and average move counts (winning vs. non-winning episodes);
 `get_train_data_info` summarizes the label distribution of a generated dataset.
