@@ -33,10 +33,16 @@ class _TensorNode:
         self.parents = parents
 
 
+_UNSET_INPUT_SHAPE = object()
+
+
 class _FakeModel:
-    def __init__(self, inputs=None, outputs=None):
+    def __init__(self, inputs=None, outputs=None, input_shape=_UNSET_INPUT_SHAPE):
         self.inputs = inputs
         self.outputs = outputs
+        self.input_shape = (
+            (None, *mahjong_v0.OBSERVATION_SHAPE) if input_shape is _UNSET_INPUT_SHAPE else input_shape
+        )
         self.compiled = None
         self.fit_calls: list[dict] = []
         self.saved_paths: list[str] = []
@@ -64,7 +70,7 @@ class _FakeModel:
         return (0.25, 0.75)
 
 
-def _make_fake_keras():
+def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
     loaded_paths: list[str] = []
     tensorboard_log_dirs: list[str] = []
     checkpoint_configs: list[dict] = []
@@ -102,7 +108,7 @@ def _make_fake_keras():
         @staticmethod
         def load_model(path):
             loaded_paths.append(str(path))
-            model = _FakeModel()
+            model = _FakeModel(input_shape=loaded_input_shape)
             created_models.append(model)
             return model
 
@@ -609,7 +615,10 @@ class TrainPipelineTest(unittest.TestCase):
                 self.model = model
 
         class _ResumableFakeModel:
-            def __init__(self):
+            def __init__(self, input_shape=_UNSET_INPUT_SHAPE):
+                self.input_shape = (
+                    (None, *mahjong_v0.OBSERVATION_SHAPE) if input_shape is _UNSET_INPUT_SHAPE else input_shape
+                )
                 self.optimizer = type("_Opt", (), {"learning_rate": 0.0001})()
                 self.compiled = None
                 self.fit_calls: list[dict] = []
@@ -834,6 +843,279 @@ class TrainPipelineTest(unittest.TestCase):
             self.assertEqual(len(tracker["created_models"][0].fit_calls), 0)
             self.assertEqual(len(tracker["created_models"][0].evaluated_datasets), 1)
             self.assertIn("10/10", buf.getvalue())
+
+
+class NoValidationSplitTest(unittest.TestCase):
+    """validation_size == 0 (rate 0 or dataset too small) must skip val-dependent callbacks."""
+
+    def _assert_no_validation_fit(self, model, model_path):
+        self.assertEqual(len(model.fit_calls), 1)
+        fit_call = model.fit_calls[0]
+        self.assertIsNone(fit_call["validation_data"])
+        kinds = [cb[0] if isinstance(cb, tuple) else type(cb).__name__ for cb in fit_call["callbacks"]]
+        self.assertEqual(len(fit_call["callbacks"]), 2)
+        self.assertEqual(kinds[0], "TensorBoard")
+        for forbidden in ("ModelCheckpoint", "EarlyStopping", "ReduceLROnPlateau"):
+            self.assertNotIn(forbidden, kinds)
+        state_cb = fit_call["callbacks"][1]
+        self.assertTrue(hasattr(state_cb, "improved_this_run"))
+        # model_target saved exactly once after fit (ModelCheckpoint is not attached).
+        self.assertEqual(model.saved_paths, [str(model_path)])
+        self.assertEqual(Path(model_path).read_text(encoding="utf-8"), "fake-model")
+        self.assertEqual(len(model.evaluated_datasets), 1)
+
+    def test_zero_validation_rate_skips_val_callbacks_and_saves_once(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                fake_keras, tracker = _make_fake_keras()
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    root = Path(tmp_dir)
+                    data_path = root / "data.npy"
+                    labels_path = root / "labels.npy"
+                    model_path = root / "discard_model.keras"
+                    last_ckpt_path = root / "last_checkpoint.keras"
+                    np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+                    np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+                    if not fresh:
+                        model_path.write_text("prior-best", encoding="utf-8")
+                        last_ckpt_path.write_text("prior-last", encoding="utf-8")
+
+                    with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            train(
+                                data_path=data_path,
+                                labels_path=labels_path,
+                                epochs=2,
+                                model_path=model_path,
+                                log_dir=root / "logs",
+                                validation_rate=0.0,
+                                fresh=fresh,
+                            )
+
+                    self.assertEqual(tracker["checkpoint_configs"], [])
+                    model = tracker["created_models"][-1]
+                    self._assert_no_validation_fit(model, model_path)
+                    # Evaluation must use the in-memory discard_model, never a reload of model_target.
+                    expected_loads = [] if fresh else [str(last_ckpt_path)]
+                    self.assertEqual(tracker["loaded_paths"], expected_loads)
+
+    def test_small_dataset_with_zero_validation_samples_behaves_like_zero_rate(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            model_path = root / "discard_model.keras"
+            np.save(data_path, np.zeros((5, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:5])
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        epochs=2,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        validation_rate=0.1,
+                        fresh=True,
+                    )
+
+            self.assertEqual(tracker["checkpoint_configs"], [])
+            self._assert_no_validation_fit(tracker["created_models"][-1], model_path)
+
+
+class TrainCheckpointSavePolicyTest(unittest.TestCase):
+    """With a non-empty validation split, ModelCheckpoint owns model_target saves."""
+
+    class _PolicyModel:
+        def __init__(self):
+            self.input_shape = (None, *mahjong_v0.OBSERVATION_SHAPE)
+            self.optimizer = type("_Opt", (), {"learning_rate": 0.0001})()
+            self.compiled = None
+            self.fit_calls: list[dict] = []
+            self.saved_paths: list[str] = []
+            self.evaluated_datasets: list = []
+
+        def compile(self, **kwargs):
+            self.compiled = kwargs
+
+        def fit(self, train_ds, epochs=1, validation_data=None, callbacks=None, initial_epoch=0):
+            cb_list = list(callbacks or [])
+            self.fit_calls.append({"initial_epoch": initial_epoch, "validation_data": validation_data})
+            for cb in cb_list:
+                if hasattr(cb, "set_model"):
+                    cb.set_model(self)
+            for cb in cb_list:
+                if hasattr(cb, "on_train_begin"):
+                    cb.on_train_begin({})
+            # Simulate one epoch improving on everything (val_acc=0.9).
+            for cb in cb_list:
+                if hasattr(cb, "on_epoch_end"):
+                    cb.on_epoch_end(initial_epoch, {"val_categorical_accuracy": 0.9})
+
+        def save(self, path):
+            Path(path).write_text("saved-weights", encoding="utf-8")
+            self.saved_paths.append(str(path))
+
+        def evaluate(self, test_ds):
+            self.evaluated_datasets.append(test_ds)
+            return (0.2, 0.8)
+
+    class _CheckpointCB:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.best = kwargs.get("initial_value_threshold")
+
+        def on_epoch_end(self, epoch, logs=None):
+            val = (logs or {}).get("val_categorical_accuracy")
+            if self.best is None or (val is not None and val > self.best):
+                self.best = val
+                Path(self.kwargs["filepath"]).write_text(f"best-{epoch}", encoding="utf-8")
+
+    class _StatefulCB:
+        def __init__(self, **kwargs):
+            self.best = kwargs.get("initial_value_threshold")
+            self.wait = 0
+            self.best_epoch = 0
+
+    def _run(self, fresh):
+        import json
+
+        model = self._PolicyModel()
+        loaded: list[str] = []
+
+        def _load(path):
+            loaded.append(str(path))
+            return model
+
+        class _Saving:
+            load_model = staticmethod(_load)
+
+        class _Callbacks:
+            TensorBoard = staticmethod(lambda log_dir: ("TensorBoard", str(log_dir)))
+            EarlyStopping = staticmethod(lambda **kw: TrainCheckpointSavePolicyTest._StatefulCB(**kw))
+            ReduceLROnPlateau = staticmethod(lambda **kw: TrainCheckpointSavePolicyTest._StatefulCB(**kw))
+            ModelCheckpoint = staticmethod(lambda **kw: TrainCheckpointSavePolicyTest._CheckpointCB(**kw))
+
+        fake_keras = type(
+            "_FakeKeras",
+            (),
+            {
+                "saving": _Saving,
+                "callbacks": _Callbacks,
+                "optimizers": type("_OptMod", (), {"Adam": staticmethod(lambda **kw: ("Adam", kw))}),
+                "losses": type("_LossMod", (), {"CategoricalCrossentropy": staticmethod(lambda: "cc")}),
+                "metrics": type("_MetMod", (), {"CategoricalAccuracy": staticmethod(lambda: "ca")}),
+            },
+        )()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            model_path = root / "discard_model.keras"
+            last_ckpt_path = root / "last_checkpoint.keras"
+            state_path = root / "training_state.json"
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+            if not fresh:
+                model_path.write_text("prior-best", encoding="utf-8")
+                last_ckpt_path.write_text("prior-last", encoding="utf-8")
+                state_path.write_text(
+                    json.dumps({"completed_epoch": 1, "best_val_categorical_accuracy": 0.68}),
+                    encoding="utf-8",
+                )
+
+            with (
+                mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)),
+                mock.patch.object(agent_module, "create_discard_model", return_value=model),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    data_path=data_path,
+                    labels_path=labels_path,
+                    epochs=2,
+                    model_path=model_path,
+                    log_dir=root / "logs",
+                    fresh=fresh,
+                )
+
+            self.assertEqual(len(model.fit_calls), 1)
+            self.assertIsNotNone(model.fit_calls[0]["validation_data"])
+            # ModelCheckpoint wrote the improved weights; train() must not save again.
+            self.assertNotIn(str(model_path), model.saved_paths)
+            self.assertEqual(model_path.read_text(encoding="utf-8"), f"best-{model.fit_calls[0]['initial_epoch']}")
+            # Improved run evaluates the in-memory model and never reloads model_target.
+            self.assertEqual(len(model.evaluated_datasets), 1)
+            self.assertEqual(loaded, [] if fresh else [str(last_ckpt_path)])
+
+    def test_fresh_run_with_improvement_relies_on_model_checkpoint_save(self):
+        self._run(fresh=True)
+
+    def test_resume_run_with_improvement_relies_on_model_checkpoint_save(self):
+        self._run(fresh=False)
+
+
+class ModelInputShapeValidationTest(unittest.TestCase):
+    def test_load_model_rejects_legacy_or_invalid_input_shapes(self):
+        for bad_shape in [(None, 20, 34), (None, 26), (None, 26, 34, 1), [(None, 26, 34)], None]:
+            with self.subTest(input_shape=bad_shape):
+                fake_keras, _ = _make_fake_keras(loaded_input_shape=bad_shape)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    ckpt = Path(tmp_dir) / "legacy.keras"
+                    ckpt.write_text("legacy-checkpoint", encoding="utf-8")
+                    with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                        with self.assertRaises(ValueError) as ctx:
+                            load_model(ckpt)
+                message = str(ctx.exception)
+                self.assertIn(str(ckpt), message)
+                self.assertIn("ADR-0002", message)
+                self.assertIn(str(mahjong_v0.OBSERVATION_SHAPE), message)
+                self.assertIn("26", message)
+                self.assertIn("--fresh", message)
+
+    def test_load_model_accepts_current_observation_shape(self):
+        fake_keras, _ = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ckpt = Path(tmp_dir) / "current.keras"
+            ckpt.write_text("current-checkpoint", encoding="utf-8")
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                model = load_model(ckpt)
+        self.assertEqual(model.input_shape, (None, *mahjong_v0.OBSERVATION_SHAPE))
+
+    def test_train_resume_rejects_legacy_checkpoint_before_compile_or_fit(self):
+        for source in ("model", "last_checkpoint"):
+            with self.subTest(source=source):
+                fake_keras, tracker = _make_fake_keras(loaded_input_shape=(None, 20, 34))
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    root = Path(tmp_dir)
+                    data_path = root / "data.npy"
+                    labels_path = root / "labels.npy"
+                    model_path = root / "discard_model.keras"
+                    last_ckpt_path = root / "last_checkpoint.keras"
+                    np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+                    np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+                    model_path.write_text("legacy-model", encoding="utf-8")
+                    if source == "last_checkpoint":
+                        last_ckpt_path.write_text("legacy-last", encoding="utf-8")
+
+                    with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                        with self.assertRaises(ValueError) as ctx:
+                            train(
+                                data_path=data_path,
+                                labels_path=labels_path,
+                                model_path=model_path,
+                                log_dir=root / "logs",
+                                fresh=False,
+                            )
+
+                    expected_source = last_ckpt_path if source == "last_checkpoint" else model_path
+                    self.assertIn(str(expected_source), str(ctx.exception))
+                    self.assertEqual(tracker["loaded_paths"], [str(expected_source)])
+                    loaded = tracker["created_models"][0]
+                    self.assertIsNone(loaded.compiled)
+                    self.assertEqual(loaded.fit_calls, [])
 
 
 class DiscardModelArchitectureTest(unittest.TestCase):
