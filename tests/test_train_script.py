@@ -177,6 +177,44 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
             mock_train.assert_called_once()
             self.assertFalse(mock_train.call_args.kwargs["fresh"])
 
+    def test_resume_with_legacy_20x34_checkpoint_fails_fast_before_training(self):
+        from tests._agent_fakes import FakeDataset
+        from tests.test_agent_pipeline import _make_fake_keras
+
+        fake_keras, tracker = _make_fake_keras(loaded_input_shape=(None, 20, 34))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir) / "legacy_resume"
+            self._seed_dataset(out_dir)
+            model_path = out_dir / "discard_model.keras"
+            model_path.write_text("legacy-20x34-model", encoding="utf-8")
+
+            from agent import agent as agent_module
+
+            with (
+                mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)),
+                mock.patch.object(self.train_script, "_configure_runtime"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    self.train_script.main(
+                        [
+                            "--output-dir",
+                            str(out_dir),
+                            "--reuse-data",
+                            "--resume",
+                            "--eval-episodes",
+                            "0",
+                        ]
+                    )
+
+            message = str(ctx.exception)
+            self.assertIn("ADR-0002", message)
+            self.assertIn(str(mahjong_v0.OBSERVATION_SHAPE), message)
+            self.assertIn("26", message)
+            loaded = tracker["created_models"][0]
+            self.assertIsNone(loaded.compiled)
+            self.assertEqual(loaded.fit_calls, [])
+
     def test_resume_eval_falls_back_to_last_checkpoint_when_best_model_not_updated(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             out_dir = Path(tmp_dir) / "exp_resume_eval"

@@ -86,8 +86,8 @@ def _build_training_state_callback(
     callbacks_module: Any,
     last_checkpoint_path: Path,
     state_path: Path,
-    early_stopping: Any,
-    reduce_lr: Any,
+    early_stopping: Any = None,
+    reduce_lr: Any = None,
     resumed_state: dict[str, Any],
 ):
     base_cls = getattr(callbacks_module, "Callback", object)
@@ -181,11 +181,30 @@ def create_discard_model():
     return model
 
 
+def _validate_model_input_shape(model: Any, source_path: Path) -> None:
+    input_shape = getattr(model, "input_shape", None)
+    valid = (
+        isinstance(input_shape, tuple)
+        and len(input_shape) == len(mahjong_v0.OBSERVATION_SHAPE) + 1
+        and tuple(input_shape[1:]) == mahjong_v0.OBSERVATION_SHAPE
+    )
+    if not valid:
+        expected = (None, *mahjong_v0.OBSERVATION_SHAPE)
+        raise ValueError(
+            f"Model at {source_path} has incompatible input_shape {input_shape!r}; expected "
+            f"{expected} (observation planes {mahjong_v0.OBSERVATION_SHAPE} per ADR-0002). "
+            "Legacy (20, 34) checkpoints cannot be resumed: retrain from scratch "
+            "without --resume (or pass --fresh)."
+        )
+
+
 def load_model(path: str | os.PathLike[str] = DEFAULT_MODEL_PATH):
     keras, _dataset = _require_ml()
     target = Path(path)
     if target.exists():
-        return keras.saving.load_model(str(target))
+        model = keras.saving.load_model(str(target))
+        _validate_model_input_shape(model, target)
+        return model
     return create_discard_model()
 
 
@@ -385,28 +404,36 @@ def train(
 
     initial_epoch = int(resumed_state.get("completed_epoch", 0))
     restored_best = resumed_state.get("best_val_categorical_accuracy")
-    checkpoint_kwargs: dict[str, Any] = {
-        "filepath": str(model_target),
-        "monitor": "val_categorical_accuracy",
-        "mode": "max",
-        "save_best_only": True,
-    }
-    if restored_best is not None:
-        checkpoint_kwargs["initial_value_threshold"] = restored_best
-    checkpoint_callback = callbacks.ModelCheckpoint(**checkpoint_kwargs)
-    early_stopping = callbacks.EarlyStopping(
-        monitor="val_categorical_accuracy",
-        mode="max",
-        patience=10,
-        restore_best_weights=True,
-    )
-    reduce_lr = callbacks.ReduceLROnPlateau(
-        monitor="val_categorical_accuracy",
-        mode="max",
-        factor=0.1,
-        patience=5,
-        min_lr=1e-6,
-    )
+    # split_data reserves int(dataset_size * validation_rate) samples; a zero-sized
+    # validation split makes every val_categorical_accuracy callback meaningless.
+    has_validation = int(len(discard_output_data) * validation_rate) > 0
+    if has_validation:
+        checkpoint_kwargs: dict[str, Any] = {
+            "filepath": str(model_target),
+            "monitor": "val_categorical_accuracy",
+            "mode": "max",
+            "save_best_only": True,
+        }
+        if restored_best is not None:
+            checkpoint_kwargs["initial_value_threshold"] = restored_best
+        checkpoint_callback = callbacks.ModelCheckpoint(**checkpoint_kwargs)
+        early_stopping = callbacks.EarlyStopping(
+            monitor="val_categorical_accuracy",
+            mode="max",
+            patience=10,
+            restore_best_weights=True,
+        )
+        reduce_lr = callbacks.ReduceLROnPlateau(
+            monitor="val_categorical_accuracy",
+            mode="max",
+            factor=0.1,
+            patience=5,
+            min_lr=1e-6,
+        )
+    else:
+        checkpoint_callback = None
+        early_stopping = None
+        reduce_lr = None
     state_callback = _build_training_state_callback(
         callbacks_module=callbacks,
         last_checkpoint_path=last_checkpoint_path,
@@ -422,22 +449,38 @@ def train(
             "skipping fit (pass a larger --epochs to continue)."
         )
     else:
-        fit_kwargs: dict[str, Any] = {
-            "epochs": epochs,
-            "validation_data": validation_discard_dataset,
-            "callbacks": [tensorboard_callback, checkpoint_callback, early_stopping, reduce_lr, state_callback],
-        }
+        if has_validation:
+            fit_kwargs: dict[str, Any] = {
+                "epochs": epochs,
+                "validation_data": validation_discard_dataset,
+                "callbacks": [tensorboard_callback, checkpoint_callback, early_stopping, reduce_lr, state_callback],
+            }
+        else:
+            fit_kwargs = {
+                "epochs": epochs,
+                "callbacks": [tensorboard_callback, state_callback],
+            }
         if initial_epoch > 0:
             fit_kwargs["initial_epoch"] = initial_epoch
         discard_model.fit(train_discard_dataset, **fit_kwargs)
 
-        if fresh and not state_callback.improved_this_run:
-            discard_model.save(str(model_target))
-        elif not fresh and not model_target.exists() and restored_best is None:
+        if has_validation:
+            if fresh and not state_callback.improved_this_run:
+                discard_model.save(str(model_target))
+            elif not fresh and not model_target.exists() and restored_best is None:
+                discard_model.save(str(model_target))
+        else:
+            # No ModelCheckpoint attached, so persist the final weights ourselves.
             discard_model.save(str(model_target))
 
     eval_model = discard_model
-    if not fresh and not state_callback.improved_this_run and model_target.exists() and last_checkpoint_path.exists():
+    if (
+        has_validation
+        and not fresh
+        and not state_callback.improved_this_run
+        and model_target.exists()
+        and last_checkpoint_path.exists()
+    ):
         eval_model = load_model(model_target)
     loss, accuracy = eval_model.evaluate(test_discard_dataset)
     print(f"{loss=}")
