@@ -13,7 +13,9 @@ These tests lock three guarantees:
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -85,6 +87,21 @@ class MissingMlExtraGuardTest(unittest.TestCase):
         data = np.zeros((2, 26, 34))
         labels = np.zeros((2, 34))
         self._assert_missing_ml_guard(lambda: split_data(data, labels))
+
+
+class ColabMlDependencySyncTest(unittest.TestCase):
+    """Colab fallback pip-install specs must stay in sync with pyproject.toml [ml]."""
+
+    def test_colab_setup_script_matches_pyproject_ml_specs(self):
+        from agent.colab_train import _REMOTE_SETUP_SCRIPT
+
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        with pyproject_path.open("rb") as f:
+            pyproject = tomllib.load(f)
+        ml_specs = pyproject["project"]["optional-dependencies"]["ml"]
+        self.assertTrue(ml_specs)
+        for spec in ml_specs:
+            self.assertIn(f'"{spec}"', _REMOTE_SETUP_SCRIPT)
 
 
 if __name__ == "__main__":

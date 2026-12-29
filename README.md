@@ -69,7 +69,7 @@ scripts/train_colab.sh      # One-command Google Colab CLI (`colab`) GPU trainer
 
 ## Development setup
 
-Requires Python >= 3.10 and [uv](https://docs.astral.sh/uv/).
+Requires Python >= 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync                      # core dependencies (gymnasium, numpy, pettingzoo)

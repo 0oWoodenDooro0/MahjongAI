@@ -98,7 +98,7 @@ def run(cmd, cwd=None):
 if any(importlib.util.find_spec(pkg) is None for pkg in ("pettingzoo", "gymnasium")):
     run([sys.executable, "-m", "pip", "install", "-q", "pettingzoo~=1.24.3", "gymnasium~=1.0.0"])
 if any(importlib.util.find_spec(pkg) is None for pkg in ("tensorflow", "keras")):
-    run([sys.executable, "-m", "pip", "install", "-q", "keras~=3.7.0", "tensorflow>=2.18.0"])
+    run([sys.executable, "-m", "pip", "install", "-q", "keras>=3.15.0,<4", "tensorflow>=2.18.0"])
 run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(repo_dir)])
 
 # Check environment in a subprocess so the parent kernel never initializes CUDA memory.
