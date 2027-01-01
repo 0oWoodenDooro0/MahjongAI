@@ -362,6 +362,58 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             self.train_script.main([*base, *bad_args])
 
+    def test_zero_episodes_allowed_with_skip_generate_or_reuse_data_but_negative_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir) / "zero_episodes"
+            self._seed_dataset(out_dir)
+
+            with (
+                mock.patch.object(self.train_script, "make_train_data") as mock_gen,
+                mock.patch.object(self.train_script, "train") as mock_train,
+                mock.patch.object(self.train_script, "_configure_runtime"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = self.train_script.main(
+                    [
+                        "--output-dir",
+                        str(out_dir),
+                        "--episodes",
+                        "0",
+                        "--skip-generate",
+                        "--skip-train",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                rc = self.train_script.main(
+                    [
+                        "--output-dir",
+                        str(out_dir),
+                        "--episodes",
+                        "0",
+                        "--reuse-data",
+                        "--skip-train",
+                        "--eval-episodes",
+                        "0",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+            mock_gen.assert_not_called()
+            mock_train.assert_not_called()
+
+            for flag in ("--skip-generate", "--reuse-data"):
+                with self.subTest(flag=flag):
+                    with self.assertRaises(ValueError):
+                        self.train_script.main(
+                            [
+                                "--output-dir",
+                                str(out_dir),
+                                "--episodes",
+                                "-1",
+                                flag,
+                                "--skip-train",
+                            ]
+                        )
+
 
 class ColabCliScriptContractTest(unittest.TestCase):
     def test_colab_cli_script_syntax_and_help(self):

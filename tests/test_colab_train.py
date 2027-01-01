@@ -1,5 +1,6 @@
 """Tests for agent.colab_train GPU fallback orchestration and project script entry points."""
 
+import importlib.util
 import ast
 import contextlib
 import io
@@ -11,6 +12,17 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SHARED_TRAINING_FLAGS = (
+    "--output-dir",
+    "--agent",
+    "--episodes",
+    "--epochs",
+    "--batch-size",
+    "--lr",
+    "--eval-episodes",
+    "--seed",
+)
 
 
 class ColabGpuFallbackTest(unittest.TestCase):
@@ -210,6 +222,9 @@ class ColabGpuFallbackTest(unittest.TestCase):
         with (
             mock.patch.object(Path, "exists", return_value=False),
             mock.patch.object(Path, "mkdir"),
+            mock.patch.object(
+                Path, "read_bytes", return_value=(REPO_ROOT / "pyproject.toml").read_bytes()
+            ),
             mock.patch("tarfile.open", return_value=fake_tar),
             mock.patch("subprocess.Popen", side_effect=_FakePopen),
             contextlib.redirect_stdout(io.StringIO()),
@@ -224,6 +239,45 @@ class ColabGpuFallbackTest(unittest.TestCase):
         self.assertTrue(inline_snippets, "Expected setup script to run an inline python -c check")
         for snippet in inline_snippets:
             ast.parse(snippet, feature_version=(3, 10))
+
+    def test_shared_training_flags_match_between_train_and_colab_parsers(self):
+        from agent import colab_train, train_pipeline
+
+        train_actions = {action.dest: action for action in train_pipeline._build_parser()._actions}
+        colab_actions = {action.dest: action for action in colab_train._build_parser()._actions}
+        for flag in SHARED_TRAINING_FLAGS:
+            dest = flag.lstrip("-").replace("-", "_")
+            with self.subTest(flag=flag):
+                self.assertIn(dest, train_actions)
+                self.assertIn(dest, colab_actions)
+                train_action = train_actions[dest]
+                colab_action = colab_actions[dest]
+                self.assertEqual(train_action.type, colab_action.type)
+                self.assertEqual(train_action.default, colab_action.default)
+                self.assertEqual(train_action.choices, colab_action.choices)
+
+    def test_main_rejects_invalid_numeric_arguments_before_colab_cli_check(self):
+        from agent import colab_train
+
+        for bad_args in (
+            ["--episodes", "0"],
+            ["--episodes", "-1"],
+            ["--epochs", "0"],
+            ["--batch-size", "0"],
+            ["--lr", "0"],
+            ["--lr", "nan"],
+            ["--eval-episodes", "-1"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                # shutil.which returns None: a RuntimeError here would mean the CLI
+                # check ran before validation, so ValueError proves fail-fast ordering.
+                with (
+                    mock.patch("agent.colab_train.shutil.which", return_value=None),
+                    mock.patch("agent.colab_train.provision_session") as mock_provision,
+                    self.assertRaises(ValueError),
+                ):
+                    colab_train.main(bad_args)
+                mock_provision.assert_not_called()
 
     def test_main_reuse_data_and_resume_validate_missing_local_files_before_provisioning(self):
         from agent import colab_train
@@ -768,6 +822,107 @@ class ColabGpuFallbackTest(unittest.TestCase):
         self.assertEqual(status, "error")
         self.assertIn("without writing", detail)
         self.assertFalse(target.exists())
+
+
+class RemoteSetupDependencySpecTest(unittest.TestCase):
+    """The remote setup script must read dependency specs from the uploaded pyproject.toml."""
+
+    def _exec_setup_script(self, pyproject_bytes: bytes, missing_packages: set[str]) -> list[list[str]]:
+        from agent import colab_train
+
+        popen_cmds: list[list[str]] = []
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                popen_cmds.append([str(part) for part in cmd])
+                self.stdout = iter(())
+
+            def wait(self) -> int:
+                return 0
+
+        def _fake_find_spec(name, *args, **kwargs):
+            if name in missing_packages:
+                return None
+            return importlib.util.spec_from_loader(name, loader=None)
+
+        fake_tar = mock.MagicMock()
+        fake_tar.__enter__.return_value = fake_tar
+        fake_tar.__exit__.return_value = False
+
+        with (
+            mock.patch.object(Path, "exists", return_value=False),
+            mock.patch.object(Path, "mkdir"),
+            mock.patch.object(Path, "read_bytes", return_value=pyproject_bytes),
+            mock.patch("tarfile.open", return_value=fake_tar),
+            mock.patch("importlib.util.find_spec", side_effect=_fake_find_spec),
+            mock.patch("subprocess.Popen", side_effect=_FakePopen),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            exec(compile(colab_train._REMOTE_SETUP_SCRIPT, "<colab-setup>", "exec"), {})
+        return popen_cmds
+
+    @staticmethod
+    def _pip_install_cmds(popen_cmds: list[list[str]]) -> list[list[str]]:
+        return [
+            cmd for cmd in popen_cmds if "pip" in cmd and "install" in cmd and "-e" not in cmd
+        ]
+
+    def test_setup_script_has_no_hardcoded_dependency_specs(self):
+        from agent import colab_train
+
+        script = colab_train._REMOTE_SETUP_SCRIPT
+        for hardcoded in ("pettingzoo~=", "gymnasium~=", "keras>=", "tensorflow>="):
+            self.assertNotIn(hardcoded, script)
+        self.assertIn("pyproject.toml", script)
+        self.assertIn("tomllib", script)
+
+    def test_missing_core_package_installs_non_numpy_specs_from_pyproject(self):
+        pyproject = (REPO_ROOT / "pyproject.toml").read_bytes()
+        popen_cmds = self._exec_setup_script(pyproject, missing_packages={"pettingzoo"})
+
+        install_cmds = self._pip_install_cmds(popen_cmds)
+        self.assertEqual(len(install_cmds), 1)
+        # numpy is preinstalled, so it must be skipped; gymnasium + pettingzoo installed.
+        self.assertNotIn("gymnasium~=1.0.0", install_cmds[0][: install_cmds[0].index("-q")])
+        args = install_cmds[0][install_cmds[0].index("-q") + 1 :]
+        self.assertEqual(sorted(args), sorted(["gymnasium~=1.0.0", "pettingzoo~=1.24.3"]))
+        self.assertNotIn("numpy~=2.0.2", args)
+
+    def test_missing_ml_package_installs_ml_specs_from_pyproject(self):
+        pyproject = (REPO_ROOT / "pyproject.toml").read_bytes()
+        popen_cmds = self._exec_setup_script(pyproject, missing_packages={"keras"})
+
+        install_cmds = self._pip_install_cmds(popen_cmds)
+        self.assertEqual(len(install_cmds), 1)
+        args = install_cmds[0][install_cmds[0].index("-q") + 1 :]
+        self.assertEqual(sorted(args), sorted(["keras>=3.15.0,<4", "tensorflow>=2.18.0"]))
+
+    def test_custom_pyproject_specs_are_honored(self):
+        pyproject = (
+            b'[project]\nname = "demo"\ndependencies = ["foo-bar>=1.0"]\n'
+            b'\n[project.optional-dependencies]\nml = ["baz-qux~=2.0"]\n'
+        )
+        popen_cmds = self._exec_setup_script(pyproject, missing_packages={"foo_bar", "baz_qux"})
+
+        install_cmds = self._pip_install_cmds(popen_cmds)
+        self.assertEqual(len(install_cmds), 2)
+        all_args = [arg for cmd in install_cmds for arg in cmd]
+        self.assertIn("foo-bar>=1.0", all_args)
+        self.assertIn("baz-qux~=2.0", all_args)
+
+    def test_unparseable_dependency_spec_raises_value_error(self):
+        pyproject = b'[project]\nname = "demo"\ndependencies = ["==broken"]\n'
+        with self.assertRaises(ValueError):
+            self._exec_setup_script(pyproject, missing_packages=set())
+
+    def test_all_packages_present_skips_pip_install_before_editable_install(self):
+        pyproject = (REPO_ROOT / "pyproject.toml").read_bytes()
+        popen_cmds = self._exec_setup_script(pyproject, missing_packages=set())
+
+        self.assertEqual(self._pip_install_cmds(popen_cmds), [])
+        editable = [cmd for cmd in popen_cmds if "-e" in cmd]
+        self.assertEqual(len(editable), 1)
+        self.assertEqual(editable[0][-1], "/content/MahjongAI")
 
 
 class ProjectScriptsEntryPointTest(unittest.TestCase):

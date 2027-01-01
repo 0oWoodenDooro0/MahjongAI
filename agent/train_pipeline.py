@@ -98,21 +98,19 @@ def _validate_dataset_files(data_path: Path, labels_path: Path) -> None:
         raise ValueError(f"Dataset at {data_path} is empty (0 discard samples).")
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="End-to-end MahjongAI discard model retraining script (local and Colab)."
-    )
+def add_shared_training_args(
+    parser: argparse.ArgumentParser,
+    *,
+    output_dir_help: str | None = None,
+) -> argparse.ArgumentParser:
+    """Register the training flags shared by the local and Colab CLIs."""
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_DATA_DIR,
-        help="Base directory for generated datasets, saved model, and TensorBoard logs (default: data).",
+        help=output_dir_help
+        or "Base directory for generated datasets, saved model, and TensorBoard logs (default: data).",
     )
-    parser.add_argument("--data-path", type=Path, default=None, help="Override path for discard_data.npy.")
-    parser.add_argument("--labels-path", type=Path, default=None, help="Override path for discard_labels.npy.")
-    parser.add_argument("--model-path", type=Path, default=None, help="Override path for discard_model.keras.")
-    parser.add_argument("--log-dir", type=Path, default=None, help="Override directory for TensorBoard logs.")
-
     parser.add_argument(
         "--agent",
         choices=("algorithm", "random"),
@@ -125,17 +123,6 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_EPISODES,
         help=f"Number of self-play episodes to generate (default: {DEFAULT_EPISODES}).",
     )
-    parser.add_argument(
-        "--reuse-data",
-        action="store_true",
-        help="Reuse existing dataset files if present instead of regenerating.",
-    )
-    parser.add_argument(
-        "--skip-generate",
-        action="store_true",
-        help="Skip data generation and require existing dataset files.",
-    )
-
     parser.add_argument(
         "--epochs",
         type=int,
@@ -155,11 +142,62 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Initial Adam learning rate (default: {DEFAULT_LR}).",
     )
     parser.add_argument(
+        "--eval-episodes",
+        type=int,
+        default=DEFAULT_EVAL_EPISODES,
+        help=f"Number of episodes to evaluate trained ModelAgent (0 to skip; default: {DEFAULT_EVAL_EPISODES}).",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=DEFAULT_SPLIT_SEED,
         help=f"Base random seed for generation and split (default: {DEFAULT_SPLIT_SEED}).",
     )
+    return parser
+
+
+def validate_shared_training_args(
+    args: argparse.Namespace,
+    *,
+    allow_zero_episodes: bool = False,
+) -> None:
+    """Validate the numeric flags registered by :func:`add_shared_training_args`."""
+    if args.episodes < 0:
+        raise ValueError(f"--episodes must be >= 0, got {args.episodes}")
+    if not allow_zero_episodes and args.episodes <= 0:
+        raise ValueError(f"--episodes must be > 0 when generating data, got {args.episodes}")
+    if args.epochs <= 0:
+        raise ValueError(f"--epochs must be > 0, got {args.epochs}")
+    if args.batch_size <= 0:
+        raise ValueError(f"--batch-size must be > 0, got {args.batch_size}")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        raise ValueError(f"--lr must be finite and > 0, got {args.lr}")
+    if args.eval_episodes < 0:
+        raise ValueError(f"--eval-episodes must be >= 0, got {args.eval_episodes}")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="End-to-end MahjongAI discard model retraining script (local and Colab)."
+    )
+    add_shared_training_args(parser)
+
+    parser.add_argument("--data-path", type=Path, default=None, help="Override path for discard_data.npy.")
+    parser.add_argument("--labels-path", type=Path, default=None, help="Override path for discard_labels.npy.")
+    parser.add_argument("--model-path", type=Path, default=None, help="Override path for discard_model.keras.")
+    parser.add_argument("--log-dir", type=Path, default=None, help="Override directory for TensorBoard logs.")
+
+    parser.add_argument(
+        "--reuse-data",
+        action="store_true",
+        help="Reuse existing dataset files if present instead of regenerating.",
+    )
+    parser.add_argument(
+        "--skip-generate",
+        action="store_true",
+        help="Skip data generation and require existing dataset files.",
+    )
+
     parser.add_argument(
         "--test-rate",
         type=float,
@@ -188,12 +226,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Stop after dataset generation and summary (no TensorFlow/Keras required).",
     )
     parser.add_argument(
-        "--eval-episodes",
-        type=int,
-        default=DEFAULT_EVAL_EPISODES,
-        help=f"Number of episodes to evaluate trained ModelAgent (0 to skip; default: {DEFAULT_EVAL_EPISODES}).",
-    )
-    parser.add_argument(
         "--eval-seed",
         type=int,
         default=None,
@@ -203,18 +235,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
-    if args.episodes < 0:
-        raise ValueError(f"--episodes must be >= 0, got {args.episodes}")
-    if not args.skip_generate and not args.reuse_data and args.episodes <= 0:
-        raise ValueError(f"--episodes must be > 0 when generating data, got {args.episodes}")
-    if args.epochs <= 0:
-        raise ValueError(f"--epochs must be > 0, got {args.epochs}")
-    if args.batch_size <= 0:
-        raise ValueError(f"--batch-size must be > 0, got {args.batch_size}")
-    if not math.isfinite(args.lr) or args.lr <= 0:
-        raise ValueError(f"--lr must be finite and > 0, got {args.lr}")
-    if args.eval_episodes < 0:
-        raise ValueError(f"--eval-episodes must be >= 0, got {args.eval_episodes}")
+    validate_shared_training_args(args, allow_zero_episodes=bool(args.skip_generate or args.reuse_data))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -24,17 +24,12 @@ import tarfile
 import tempfile
 
 from agent.agent import (
-    DEFAULT_DATA_DIR,
-    DEFAULT_SPLIT_SEED,
     LAST_CHECKPOINT_FILENAME,
     TRAINING_STATE_FILENAME,
 )
 from agent.train_pipeline import (
-    DEFAULT_BATCH_SIZE,
-    DEFAULT_EPISODES,
-    DEFAULT_EPOCHS,
-    DEFAULT_EVAL_EPISODES,
-    DEFAULT_LR,
+    add_shared_training_args,
+    validate_shared_training_args,
 )
 
 DEFAULT_GPU = "L4"
@@ -60,10 +55,12 @@ _NOT_FOUND_PATTERN = re.compile(r"\b(?:404|not found|no such file)\b", re.IGNORE
 
 _REMOTE_SETUP_SCRIPT = """\
 import importlib.util
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 from pathlib import Path
 
 repo_dir = Path("/content/MahjongAI")
@@ -95,10 +92,30 @@ def run(cmd, cwd=None):
     if rc != 0:
         raise subprocess.CalledProcessError(rc, cmd)
 
-if any(importlib.util.find_spec(pkg) is None for pkg in ("pettingzoo", "gymnasium")):
-    run([sys.executable, "-m", "pip", "install", "-q", "pettingzoo~=1.24.3", "gymnasium~=1.0.0"])
-if any(importlib.util.find_spec(pkg) is None for pkg in ("tensorflow", "keras")):
-    run([sys.executable, "-m", "pip", "install", "-q", "keras>=3.15.0,<4", "tensorflow>=2.18.0"])
+pyproject_bytes = (repo_dir / "pyproject.toml").read_bytes()
+project = tomllib.loads(pyproject_bytes.decode("utf-8"))["project"]
+
+def _parse_dependency(spec):
+    match = re.match(r"^[A-Za-z0-9_.-]+", spec.strip())
+    if match is None:
+        raise ValueError(f"Could not parse package name from dependency spec: {spec!r}")
+    return match.group(0).lower().replace("-", "_"), spec
+
+core_deps = [_parse_dependency(spec) for spec in project.get("dependencies", [])]
+ml_deps = [
+    _parse_dependency(spec)
+    for spec in project.get("optional-dependencies", {}).get("ml", [])
+]
+
+if core_deps and any(importlib.util.find_spec(pkg) is None for pkg, _ in core_deps):
+    install_core = [
+        spec for pkg, spec in core_deps
+        if pkg != "numpy" or importlib.util.find_spec(pkg) is None
+    ]
+    if install_core:
+        run([sys.executable, "-m", "pip", "install", "-q", *install_core])
+if ml_deps and any(importlib.util.find_spec(pkg) is None for pkg, _ in ml_deps):
+    run([sys.executable, "-m", "pip", "install", "-q", *(spec for _, spec in ml_deps)])
 run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(repo_dir)])
 
 # Check environment in a subprocess so the parent kernel never initializes CUDA memory.
@@ -587,53 +604,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "When paired with --reuse-data/--resume, reuses artifacts already in remote /content/output."
         ),
     )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DEFAULT_DATA_DIR,
-        help="Local directory to save downloaded model/data (default: data).",
-    )
-    parser.add_argument(
-        "--agent",
-        choices=("algorithm", "random"),
-        default="algorithm",
-        help="Teacher policy for dataset generation (default: algorithm).",
-    )
-    parser.add_argument(
-        "--episodes",
-        type=int,
-        default=DEFAULT_EPISODES,
-        help=f"Self-play episodes to generate (default: {DEFAULT_EPISODES}).",
-    )
-    parser.add_argument(
-        "--epochs",
-        type=int,
-        default=DEFAULT_EPOCHS,
-        help=f"Maximum training epochs (default: {DEFAULT_EPOCHS}).",
-    )
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=DEFAULT_BATCH_SIZE,
-        help=f"Mini-batch size (default: {DEFAULT_BATCH_SIZE}).",
-    )
-    parser.add_argument(
-        "--lr",
-        type=float,
-        default=DEFAULT_LR,
-        help=f"Initial Adam learning rate (default: {DEFAULT_LR}).",
-    )
-    parser.add_argument(
-        "--eval-episodes",
-        type=int,
-        default=DEFAULT_EVAL_EPISODES,
-        help=f"Post-training evaluation episodes (0 to skip; default: {DEFAULT_EVAL_EPISODES}).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=DEFAULT_SPLIT_SEED,
-        help=f"Base random seed (default: {DEFAULT_SPLIT_SEED}).",
+    add_shared_training_args(
+        parser,
+        output_dir_help="Local directory to save downloaded model/data (default: data).",
     )
     parser.add_argument(
         "--reuse-data",
@@ -672,16 +645,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _validate_args(args: argparse.Namespace) -> list[str]:
     if args.attach and not args.session:
         raise ValueError("--attach requires --session <name>")
-    if args.episodes <= 0:
-        raise ValueError(f"--episodes must be > 0, got {args.episodes}")
-    if args.epochs <= 0:
-        raise ValueError(f"--epochs must be > 0, got {args.epochs}")
-    if args.batch_size <= 0:
-        raise ValueError(f"--batch-size must be > 0, got {args.batch_size}")
-    if not math.isfinite(args.lr) or args.lr <= 0:
-        raise ValueError(f"--lr must be finite and > 0, got {args.lr}")
-    if args.eval_episodes < 0:
-        raise ValueError(f"--eval-episodes must be >= 0, got {args.eval_episodes}")
+    validate_shared_training_args(args)
 
     custom_fallbacks: list[str] | None = None
     if args.gpu_fallbacks is not None:
