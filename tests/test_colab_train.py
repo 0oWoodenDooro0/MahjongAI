@@ -1,8 +1,8 @@
 """Tests for agent.colab_train GPU fallback orchestration and project script entry points."""
 
-import importlib.util
 import ast
 import contextlib
+import importlib.util
 import io
 import subprocess
 import sys
@@ -23,6 +23,45 @@ SHARED_TRAINING_FLAGS = (
     "--eval-episodes",
     "--seed",
 )
+
+
+def _exec_remote_setup_script(
+    script: str,
+    *,
+    pyproject_bytes: bytes,
+    missing_packages: set[str] | None = None,
+) -> list[list[str]]:
+    """Execute a remote Colab setup script in-process with side effects stubbed."""
+    popen_cmds: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            popen_cmds.append([str(part) for part in cmd])
+            self.stdout = iter(())
+
+        def wait(self) -> int:
+            return 0
+
+    fake_tar = mock.MagicMock()
+    fake_tar.__enter__.return_value = fake_tar
+    fake_tar.__exit__.return_value = False
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(Path, "exists", return_value=False))
+        stack.enter_context(mock.patch.object(Path, "mkdir"))
+        stack.enter_context(mock.patch.object(Path, "read_bytes", return_value=pyproject_bytes))
+        stack.enter_context(mock.patch("tarfile.open", return_value=fake_tar))
+        stack.enter_context(mock.patch("subprocess.Popen", side_effect=_FakePopen))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        if missing_packages is not None:
+            def _fake_find_spec(name, *args, **kwargs):
+                if name in missing_packages:
+                    return None
+                return importlib.util.spec_from_loader(name, loader=None)
+
+            stack.enter_context(mock.patch("importlib.util.find_spec", side_effect=_fake_find_spec))
+        exec(compile(script, "<colab-setup>", "exec"), {})
+    return popen_cmds
 
 
 class ColabGpuFallbackTest(unittest.TestCase):
@@ -205,31 +244,10 @@ class ColabGpuFallbackTest(unittest.TestCase):
 
         # Execute the remote setup script with filesystem/subprocess side effects stubbed
         # so any nested `python -c` verification snippet is also syntax-checked.
-        popen_cmds: list[list[str]] = []
-
-        class _FakePopen:
-            def __init__(self, cmd, **kwargs):
-                popen_cmds.append([str(part) for part in cmd])
-                self.stdout = iter(())
-
-            def wait(self) -> int:
-                return 0
-
-        fake_tar = mock.MagicMock()
-        fake_tar.__enter__.return_value = fake_tar
-        fake_tar.__exit__.return_value = False
-
-        with (
-            mock.patch.object(Path, "exists", return_value=False),
-            mock.patch.object(Path, "mkdir"),
-            mock.patch.object(
-                Path, "read_bytes", return_value=(REPO_ROOT / "pyproject.toml").read_bytes()
-            ),
-            mock.patch("tarfile.open", return_value=fake_tar),
-            mock.patch("subprocess.Popen", side_effect=_FakePopen),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            exec(compile(exec_scripts[0], "<colab-setup>", "exec"), {})
+        popen_cmds = _exec_remote_setup_script(
+            exec_scripts[0],
+            pyproject_bytes=(REPO_ROOT / "pyproject.toml").read_bytes(),
+        )
 
         inline_snippets = [
             cmd[cmd.index("-c") + 1]
@@ -830,36 +848,11 @@ class RemoteSetupDependencySpecTest(unittest.TestCase):
     def _exec_setup_script(self, pyproject_bytes: bytes, missing_packages: set[str]) -> list[list[str]]:
         from agent import colab_train
 
-        popen_cmds: list[list[str]] = []
-
-        class _FakePopen:
-            def __init__(self, cmd, **kwargs):
-                popen_cmds.append([str(part) for part in cmd])
-                self.stdout = iter(())
-
-            def wait(self) -> int:
-                return 0
-
-        def _fake_find_spec(name, *args, **kwargs):
-            if name in missing_packages:
-                return None
-            return importlib.util.spec_from_loader(name, loader=None)
-
-        fake_tar = mock.MagicMock()
-        fake_tar.__enter__.return_value = fake_tar
-        fake_tar.__exit__.return_value = False
-
-        with (
-            mock.patch.object(Path, "exists", return_value=False),
-            mock.patch.object(Path, "mkdir"),
-            mock.patch.object(Path, "read_bytes", return_value=pyproject_bytes),
-            mock.patch("tarfile.open", return_value=fake_tar),
-            mock.patch("importlib.util.find_spec", side_effect=_fake_find_spec),
-            mock.patch("subprocess.Popen", side_effect=_FakePopen),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            exec(compile(colab_train._REMOTE_SETUP_SCRIPT, "<colab-setup>", "exec"), {})
-        return popen_cmds
+        return _exec_remote_setup_script(
+            colab_train._REMOTE_SETUP_SCRIPT,
+            pyproject_bytes=pyproject_bytes,
+            missing_packages=missing_packages,
+        )
 
     @staticmethod
     def _pip_install_cmds(popen_cmds: list[list[str]]) -> list[list[str]]:
