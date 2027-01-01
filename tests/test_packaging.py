@@ -90,18 +90,24 @@ class MissingMlExtraGuardTest(unittest.TestCase):
 
 
 class ColabMlDependencySyncTest(unittest.TestCase):
-    """Colab fallback pip-install specs must stay in sync with pyproject.toml [ml]."""
+    """Colab pip-install specs must come from pyproject.toml, not hardcoded copies (issue #76)."""
 
-    def test_colab_setup_script_matches_pyproject_ml_specs(self):
+    def test_colab_setup_script_reads_specs_from_pyproject_instead_of_hardcoding(self):
         from agent.colab_train import _REMOTE_SETUP_SCRIPT
 
         pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         with pyproject_path.open("rb") as f:
             pyproject = tomllib.load(f)
         ml_specs = pyproject["project"]["optional-dependencies"]["ml"]
+        core_specs = pyproject["project"]["dependencies"]
         self.assertTrue(ml_specs)
-        for spec in ml_specs:
-            self.assertIn(f'"{spec}"', _REMOTE_SETUP_SCRIPT)
+        self.assertTrue(core_specs)
+        # The setup script must parse the uploaded pyproject.toml at runtime...
+        self.assertIn("pyproject.toml", _REMOTE_SETUP_SCRIPT)
+        self.assertIn("tomllib", _REMOTE_SETUP_SCRIPT)
+        # ...and must not duplicate any spec as a hardcoded literal.
+        for spec in [*core_specs, *ml_specs]:
+            self.assertNotIn(f'"{spec}"', _REMOTE_SETUP_SCRIPT)
 
 
 if __name__ == "__main__":
