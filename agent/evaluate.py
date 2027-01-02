@@ -4,7 +4,8 @@ Produces both a Markdown summary table (``eval_report.md``) and machine-readable
 JSON report (``eval_report.json``) covering:
 1. Saved training metadata (``training_state.json`` when present).
 2. Unseen test-split offline accuracy (Raw & Masked Top-1/Top-3 + Legal-Tile Mass).
-3. Seat-rotated 4-player head-to-head matchups:
+3. Seat-rotated 4-player head-to-head matchups with parity-baseline,
+   parity-delta, and deal-in-share diagnostics.
    - ``1 ModelAgent vs 3 RandomAgent``
    - ``1 ModelAgent vs 3 AlgorithmAgent``
    - ``1 AlgorithmAgent vs 3 RandomAgent`` (teacher reference)
@@ -25,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from agent import Agent, AlgorithmAgent, ModelAgent, RandomAgent
+from agent import Agent, AlgorithmAgent, ModelAgent, RandomAgent, ShantenAgent
 from agent.agent import (
     DEFAULT_DATA_DIR,
     DEFAULT_SPLIT_SEED,
@@ -38,9 +39,10 @@ from agent.train_pipeline import DEFAULT_TEST_RATE, DEFAULT_VALIDATION_RATE
 from env import mahjong_v0
 from mahjong import Action
 
-DEFAULT_EVAL_EPISODES = 40
+DEFAULT_EVAL_EPISODES = 200
 DEFAULT_EVAL_SEED = 5000
 DEFAULT_OFFLINE_BATCH_SIZE = 32
+_OPPONENT_LABELS = {"random", "algorithm", "shanten"}
 _SELF_DRAW_HAND_SIZES = frozenset((2, 5, 8, 11, 14, 17))
 _WILSON_Z_95 = 1.959963984540054
 
@@ -76,6 +78,12 @@ class MatchupSummary:
     mean_reward: float
     avg_win_moves: float
     avg_inference_ms: float
+    opponent_wins: int
+    parity_win_rate: float
+    win_rate_delta_vs_parity: float
+    parity_mean_reward: float
+    mean_reward_delta_vs_parity: float
+    deal_in_share_of_opp_wins: float
 
 
 @dataclasses.dataclass(frozen=True)
@@ -225,6 +233,13 @@ def evaluate_matchup(
 
     win_rate = wins / episodes
     ci_low, ci_high = wilson_interval(wins, episodes)
+    draw_rate = draws / episodes
+    mean_reward = reward_sum / episodes
+    opponent_wins = episodes - wins - draws
+    # Parity baselines for four equal random seats: one winner among four
+    # per non-draw game, and one +1 / three -1 reward split per non-draw game.
+    parity_win_rate = (1.0 - draw_rate) / 4.0
+    parity_mean_reward = -0.5 * (1.0 - draw_rate)
     return MatchupSummary(
         label=label,
         candidate=candidate_name,
@@ -241,10 +256,16 @@ def evaluate_matchup(
         win_rate_ci_low=ci_low,
         win_rate_ci_high=ci_high,
         deal_in_rate=deal_ins / episodes,
-        draw_rate=draws / episodes,
-        mean_reward=reward_sum / episodes,
+        draw_rate=draw_rate,
+        mean_reward=mean_reward,
         avg_win_moves=(sum(win_moves) / len(win_moves)) if win_moves else 0.0,
         avg_inference_ms=(sum(candidate_ms) / len(candidate_ms)) if candidate_ms else 0.0,
+        opponent_wins=opponent_wins,
+        parity_win_rate=parity_win_rate,
+        win_rate_delta_vs_parity=win_rate - parity_win_rate,
+        parity_mean_reward=parity_mean_reward,
+        mean_reward_delta_vs_parity=mean_reward - parity_mean_reward,
+        deal_in_share_of_opp_wins=(deal_ins / opponent_wins) if opponent_wins > 0 else 0.0,
     )
 
 
@@ -403,6 +424,20 @@ def render_markdown_report(
             f"{moves_str} | {m.avg_inference_ms:.2f} ms |"
         )
     lines.append("")
+    lines.append("## Parity-Delta & Deal-In Diagnostics")
+    lines.append("")
+    lines.append(
+        "| Matchup | Parity Win Rate | Win Δ vs Parity | Parity Mean Reward | "
+        "Reward Δ vs Parity | Opp Wins | Deal-Ins | Deal-In Share of Opp Wins |"
+    )
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for m in matchups:
+        lines.append(
+            f"| {m.label} | {m.parity_win_rate:.1%} | {m.win_rate_delta_vs_parity:+.1%} | "
+            f"{m.parity_mean_reward:+.3f} | {m.mean_reward_delta_vs_parity:+.3f} | "
+            f"{m.opponent_wins} | {m.deal_ins} | {m.deal_in_share_of_opp_wins:.1%} |"
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -411,6 +446,21 @@ def _write_atomic(path: Path, content: str) -> None:
     part_path = path.with_name(f".{path.name}.part")
     part_path.write_text(content, encoding="utf-8")
     part_path.replace(path)
+
+
+def _parse_opponents(value: str) -> tuple[str, ...]:
+    """Parse a comma-separated ``--opponents`` value into validated names."""
+    names = tuple(part.strip().lower() for part in value.split(",") if part.strip())
+    if not names:
+        raise ValueError(
+            f"--opponents must list at least one of {', '.join(sorted(_OPPONENT_LABELS))}, got {value!r}"
+        )
+    unknown = [name for name in names if name not in _OPPONENT_LABELS]
+    if unknown:
+        raise ValueError(
+            f"Unknown opponent(s) {unknown}; choose from {', '.join(sorted(_OPPONENT_LABELS))}"
+        )
+    return names
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -446,6 +496,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_EVAL_EPISODES,
         help=f"Episodes per head-to-head matchup (default: {DEFAULT_EVAL_EPISODES}; multiples of 4 balance seats).",
+    )
+    parser.add_argument(
+        "--opponents",
+        type=str,
+        default="random,algorithm",
+        help=(
+            "Comma-separated head-to-head opponents for ModelAgent: "
+            "random, algorithm, shanten (default: random,algorithm)."
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -493,6 +552,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _validate_args(args: argparse.Namespace) -> None:
     if args.episodes <= 0:
         raise ValueError(f"--episodes must be > 0, got {args.episodes}")
+    _parse_opponents(args.opponents)
     if args.batch_size <= 0:
         raise ValueError(f"--batch-size must be > 0, got {args.batch_size}")
     if (
@@ -591,28 +651,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     rotate_seats = not args.no_seat_rotation
+    opponent_names = _parse_opponents(args.opponents)
     algo_agent = AlgorithmAgent()
     random_agent = RandomAgent()
+    shanten_agent = ShantenAgent()
+    opponent_instances = {
+        "random": ("RandomAgent", random_agent),
+        "algorithm": ("AlgorithmAgent", algo_agent),
+        "shanten": ("ShantenAgent", shanten_agent),
+    }
 
-    matchups = [
-        evaluate_matchup(
-            candidate_name="ModelAgent",
-            candidate_agent=model_agent,
-            opponent_name="RandomAgent",
-            opponent_agent=random_agent,
-            episodes=args.episodes,
-            seed=args.seed,
-            rotate_seats=rotate_seats,
-        ),
-        evaluate_matchup(
-            candidate_name="ModelAgent",
-            candidate_agent=model_agent,
-            opponent_name="AlgorithmAgent",
-            opponent_agent=algo_agent,
-            episodes=args.episodes,
-            seed=args.seed,
-            rotate_seats=rotate_seats,
-        ),
+    matchups = []
+    for opponent_key in opponent_names:
+        opponent_name, opponent_instance = opponent_instances[opponent_key]
+        matchups.append(
+            evaluate_matchup(
+                candidate_name="ModelAgent",
+                candidate_agent=model_agent,
+                opponent_name=opponent_name,
+                opponent_agent=opponent_instance,
+                episodes=args.episodes,
+                seed=args.seed,
+                rotate_seats=rotate_seats,
+            )
+        )
+    matchups.append(
         evaluate_matchup(
             candidate_name="AlgorithmAgent",
             candidate_agent=algo_agent,
@@ -621,8 +684,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             episodes=args.episodes,
             seed=args.seed,
             rotate_seats=rotate_seats,
-        ),
-    ]
+        )
+    )
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     md_report = render_markdown_report(
