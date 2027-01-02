@@ -384,6 +384,8 @@ class OfflineEvaluationTest(unittest.TestCase):
                 wins=0, self_draw_wins=0, discard_wins=0, deal_ins=0, draws=4,
                 win_rate=0.0, win_rate_ci_low=0.0, win_rate_ci_high=0.0,
                 deal_in_rate=0.0, draw_rate=1.0, mean_reward=0.0, avg_win_moves=0.0, avg_inference_ms=0.0,
+                opponent_wins=0, parity_win_rate=0.0, win_rate_delta_vs_parity=0.0,
+                parity_mean_reward=0.0, mean_reward_delta_vs_parity=0.0, deal_in_share_of_opp_wins=0.0,
             )
             with (
                 mock.patch("agent.evaluate.ModelAgent", return_value=stub_agent),
