@@ -25,6 +25,7 @@ from agent import (
     AlgorithmAgent,
     ModelAgent,
     RandomAgent,
+    ShantenAgent,
     get_train_data_info,
     load_np_data,
     make_train_data,
@@ -73,6 +74,8 @@ def _build_teacher(agent_name: str) -> Agent:
         return AlgorithmAgent()
     if agent_name == "random":
         return RandomAgent()
+    if agent_name == "shanten":
+        return ShantenAgent()
     raise ValueError(f"Unsupported teacher agent: {agent_name!r}")
 
 
@@ -113,7 +116,7 @@ def add_shared_training_args(
     )
     parser.add_argument(
         "--agent",
-        choices=("algorithm", "random"),
+        choices=("algorithm", "random", "shanten"),
         default="algorithm",
         help="Teacher policy for generating discard demonstrations (default: algorithm).",
     )

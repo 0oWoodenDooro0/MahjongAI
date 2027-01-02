@@ -16,6 +16,7 @@ from .algorithmAgent import (
     _load_keras_model_with_fallback,
     _require_ml,
 )
+from .shanten_agent import ShantenAgent
 from env import mahjong_v0
 from mahjong import Action
 
@@ -572,7 +573,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
 
     gen_parser = subparsers.add_parser("generate", help="Generate discard training data from an agent.")
-    gen_parser.add_argument("--agent", choices=("algorithm", "random"), default="algorithm")
+    gen_parser.add_argument("--agent", choices=("algorithm", "random", "shanten"), default="algorithm")
     gen_parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH)
     gen_parser.add_argument("--labels-path", type=Path, default=DEFAULT_LABELS_PATH)
     gen_parser.add_argument("--times", type=int, default=1)
@@ -596,7 +597,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     eval_parser = subparsers.add_parser("eval", help="Evaluate an agent over multiple episodes.")
-    eval_parser.add_argument("--agent", choices=("algorithm", "random", "model"), default="algorithm")
+    eval_parser.add_argument("--agent", choices=("algorithm", "random", "shanten", "model"), default="algorithm")
     eval_parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     eval_parser.add_argument("--times", type=int, default=10)
     eval_parser.add_argument("--seed", type=int, default=None)
@@ -614,7 +615,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     if args.command == "generate":
-        policy: Agent = AlgorithmAgent() if args.agent == "algorithm" else RandomAgent()
+        if args.agent == "algorithm":
+            policy: Agent = AlgorithmAgent()
+        elif args.agent == "shanten":
+            policy = ShantenAgent()
+        else:
+            policy = RandomAgent()
         make_train_data(
             policy,
             data_path=args.data_path,
@@ -643,6 +649,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy = AlgorithmAgent()
         elif args.agent == "random":
             policy = RandomAgent()
+        elif args.agent == "shanten":
+            policy = ShantenAgent()
         else:
             policy = ModelAgent(discard_path=str(args.model_path))
         run_agent_in_times(policy, times=args.times, seed=args.seed)
