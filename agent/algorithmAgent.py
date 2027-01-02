@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import inspect
 import json
 import os
 from pathlib import Path
@@ -134,10 +135,12 @@ class RandomAgent(Agent):
         return observation_space['action_mask']
 
 
-_SUPPORTED_MODEL_OUTPUT_DIMS = (NUM_TILE_ACTIONS, ACTION_SPACE_SIZE)
+SUPPORTED_MODEL_OUTPUT_DIMS = (NUM_TILE_ACTIONS, ACTION_SPACE_SIZE)
 
 
-def _validate_output_shape(model: Any, source: str = "model") -> int | None:
+def validate_model_output_shape(
+    model: Any, source: str | os.PathLike[str] = "model"
+) -> int | None:
     """Validate optional ``model.output_shape`` and return ``34`` or ``39`` (or ``None`` if absent)."""
     output_shape = getattr(model, "output_shape", None)
     if output_shape is None:
@@ -145,14 +148,32 @@ def _validate_output_shape(model: Any, source: str = "model") -> int | None:
     valid = (
         isinstance(output_shape, tuple)
         and len(output_shape) == 2
-        and output_shape[1] in _SUPPORTED_MODEL_OUTPUT_DIMS
+        and output_shape[1] in SUPPORTED_MODEL_OUTPUT_DIMS
     )
     if not valid:
         raise ValueError(
             f"Unsupported output_shape {output_shape!r} for {source}; "
-            f"expected (None, dim) with dim in {_SUPPORTED_MODEL_OUTPUT_DIMS}."
+            f"expected (None, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS} "
+            "(legacy 34-action discard or unified 39-action policy per ADR-0001)."
         )
     return int(output_shape[1])
+
+
+def _accepts_training_kwarg(model: Any) -> bool:
+    """Return True if ``model`` can be invoked with a ``training`` keyword argument."""
+    try:
+        sig = inspect.signature(model)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "training" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _infer_archive_output_dim(zf: zipfile.ZipFile) -> int:
@@ -165,7 +186,7 @@ def _infer_archive_output_dim(zf: zipfile.ZipFile) -> int:
         for layer in reversed(layers):
             if layer.get("class_name") == "Dense":
                 units = layer.get("config", {}).get("units")
-                if units in _SUPPORTED_MODEL_OUTPUT_DIMS:
+                if units in SUPPORTED_MODEL_OUTPUT_DIMS:
                     return int(units)
                 break
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -211,31 +232,41 @@ class ModelAgent(Agent):
     def __init__(self, discard_path: str):
         keras, _dataset = _require_ml()
         self.discard_model = _load_keras_model_with_fallback(discard_path, keras)
-        _validate_output_shape(self.discard_model, source=str(discard_path))
+        validate_model_output_shape(self.discard_model, source=discard_path)
         self._inference_fn = None
 
     def _build_inference_fn(self):
         """Pick the fastest inference callable the policy model supports.
 
         Prefers a compiled ``@tf.function`` direct call (``model(x,
-        training=False)``) when TensorFlow is available, then a plain ``model(x)``
-        call, and finally falls back to ``model.predict`` for test doubles and
-        legacy mocks that only expose ``.predict`` (issue #88).
+        training=False)``) when TensorFlow is available, then a direct call
+        preserving ``training=False`` when supported, and finally falls back to
+        ``model.predict`` for test doubles and legacy mocks that only expose
+        ``.predict`` (issue #88).
         """
         model = self.discard_model
-        probe = np.zeros((1, *OBSERVATION_SHAPE), dtype=np.int8)
         if callable(model):
             try:
                 import tensorflow as tf
+            except ImportError:
+                tf = None
+
+            if tf is not None:
+                probe = np.zeros((1, *OBSERVATION_SHAPE), dtype=np.int8)
 
                 @tf.function
                 def _forward(x):
                     return model(x, training=False)
 
-                _forward(probe)
-                return _forward
-            except Exception:
-                return lambda x: model(x)
+                try:
+                    _forward(probe)
+                    return _forward
+                except TypeError:
+                    pass
+
+            if _accepts_training_kwarg(model):
+                return lambda x: model(x, training=False)
+            return lambda x: model(x)
         predict = getattr(model, "predict", None)
         if callable(predict):
             return lambda x: predict(x, verbose=0)
@@ -252,7 +283,7 @@ class ModelAgent(Agent):
         return fn
 
     def _get_output_dim(self) -> int | None:
-        return _validate_output_shape(self.discard_model)
+        return validate_model_output_shape(self.discard_model)
 
     @staticmethod
     def _select_masked_action(scores: np.ndarray, legal_mask: np.ndarray) -> np.ndarray:
@@ -284,9 +315,9 @@ class ModelAgent(Agent):
         x = observation_space["observation"].reshape((1, *OBSERVATION_SHAPE))
         predict = np.asarray(self._get_inference_fn()(x)).reshape(-1)
         pred_dim = int(predict.size)
-        if pred_dim not in _SUPPORTED_MODEL_OUTPUT_DIMS:
+        if pred_dim not in SUPPORTED_MODEL_OUTPUT_DIMS:
             raise ValueError(
-                f"Model returned {pred_dim} outputs; expected one of {_SUPPORTED_MODEL_OUTPUT_DIMS}."
+                f"Model returned {pred_dim} outputs; expected one of {SUPPORTED_MODEL_OUTPUT_DIMS}."
             )
         if declared_dim is not None and pred_dim != declared_dim:
             raise ValueError(

@@ -1705,7 +1705,6 @@ class DiscardModelArchitectureTest(unittest.TestCase):
 
         # Stem + 2 convs per residual block + fusion + per-tile projection.
         self.assertEqual(ops.count("Conv1D"), 2 * agent_module._TILE_AXIS_BLOCKS + 3)
-        self.assertEqual(ops.count("Conv1D"), 2 * agent_module._TILE_AXIS_BLOCKS + 3)
         self.assertIn("GlobalAveragePooling1D", ops)
         self.assertIn("RepeatVector", ops)
         self.assertIn("Concatenate", ops)
@@ -1714,12 +1713,157 @@ class DiscardModelArchitectureTest(unittest.TestCase):
     def test_tile_axis_param_count_within_budget(self):
         count = agent_module.tile_axis_model_param_count()
         self.assertLess(count, 1_500_000)
-        # Legacy 34-action head stays within budget as well.
-        self.assertLess(agent_module.tile_axis_model_param_count(output_dim=34), 1_500_000)
+        # Exact trainable param counts (stem Conv1D has no BatchNormalization).
+        self.assertEqual(agent_module.tile_axis_model_param_count(output_dim=34), 836_903)
+        self.assertEqual(count, 837_078)
         self.assertGreater(
             agent_module.tile_axis_model_param_count(output_dim=39),
             agent_module.tile_axis_model_param_count(output_dim=34),
         )
+
+    def test_custom_objects_cache_is_scoped_to_module_and_collectible(self):
+        import gc
+        import weakref
+
+        fake_keras, _ = _make_fake_keras()
+        ref = weakref.ref(fake_keras)
+        objs_a = agent_module._get_masked_custom_objects(fake_keras)
+        objs_b = agent_module._get_masked_custom_objects(fake_keras)
+        self.assertIs(objs_a, objs_b)
+
+        # A distinct module instance gets its own closures (no stale id() reuse).
+        other_keras, _ = _make_fake_keras()
+        objs_other = agent_module._get_masked_custom_objects(other_keras)
+        self.assertIsNot(objs_a, objs_other)
+
+        del fake_keras, objs_a, objs_b
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_train_rejects_resuming_legacy_softmax_output_layer_checkpoint(self):
+        class Softmax:
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            model_path = root / "discard_model.keras"
+            model_path.write_text("legacy", encoding="utf-8")
+
+            n = 6
+            obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            obs[:, 0, 0] = 1
+            labels = np.zeros((n, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+            labels[:, 0] = 1
+            np.save(data_path, obs)
+            np.save(labels_path, labels)
+
+            fake_keras, _ = _make_fake_keras(loaded_output_shape=(None, mahjong_v0.NUM_TILE_ACTIONS))
+            orig_load = fake_keras.saving.load_model
+
+            def _load_softmax_model(path):
+                model = orig_load(path)
+                model.layers = [Softmax()]
+                return model
+
+            fake_keras.saving.load_model = staticmethod(_load_softmax_model)
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with self.assertRaisesRegex(ValueError, "--fresh"):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        epochs=1,
+                        batch_size=2,
+                        fresh=False,
+                    )
+
+    def test_train_rejects_resuming_legacy_unmasked_loss_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            model_path = root / "discard_model.keras"
+            model_path.write_text("legacy", encoding="utf-8")
+
+            n = 6
+            obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            obs[:, 0, 0] = 1
+            labels = np.zeros((n, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+            labels[:, 0] = 1
+            np.save(data_path, obs)
+            np.save(labels_path, labels)
+
+            fake_keras, _ = _make_fake_keras(loaded_output_shape=(None, mahjong_v0.NUM_TILE_ACTIONS))
+            orig_load = fake_keras.saving.load_model
+
+            def _load_legacy_loss_model(path):
+                model = orig_load(path)
+                model.optimizer = object()
+                model.loss = "categorical_crossentropy"
+                return model
+
+            fake_keras.saving.load_model = staticmethod(_load_legacy_loss_model)
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with self.assertRaisesRegex(ValueError, "--fresh"):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        epochs=1,
+                        batch_size=2,
+                        fresh=False,
+                    )
+
+    def test_train_allows_resuming_masked_logits_checkpoint(self):
+        class Activation:
+            def __init__(self, name):
+                self.activation = name
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            masks_path = root / "action_masks.npy"
+            model_path = root / "discard_model.keras"
+            model_path.write_text("masked", encoding="utf-8")
+
+            n = 6
+            obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            labels = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+            labels[:, 0] = 1
+            masks = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+            masks[:, 0] = 1
+            np.save(data_path, obs)
+            np.save(labels_path, labels)
+            np.save(masks_path, masks)
+
+            fake_keras, tracker = _make_fake_keras(loaded_output_shape=(None, mahjong_v0.ACTION_SPACE_SIZE))
+            orig_load = fake_keras.saving.load_model
+
+            def _load_masked_model(path):
+                model = orig_load(path)
+                model.layers = [Activation("linear")]
+                model.optimizer = type("_Opt", (), {"learning_rate": 1e-4})()
+                model.loss = agent_module._get_masked_custom_objects(fake_keras)["masked_softmax_crossentropy"]
+                return model
+
+            fake_keras.saving.load_model = staticmethod(_load_masked_model)
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                train(
+                    data_path=data_path,
+                    labels_path=labels_path,
+                    masks_path=masks_path,
+                    model_path=model_path,
+                    log_dir=root / "logs",
+                    epochs=1,
+                    batch_size=2,
+                    fresh=False,
+                )
+            self.assertEqual(len(tracker["created_models"][-1].fit_calls), 1)
 
     def test_load_model_loads_existing_checkpoint_or_creates_new(self):
         fake_keras, tracker = _make_fake_keras()

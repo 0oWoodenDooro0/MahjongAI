@@ -14,8 +14,10 @@ from .algorithmAgent import (
     AlgorithmAgent,
     ModelAgent,
     RandomAgent,
+    SUPPORTED_MODEL_OUTPUT_DIMS,
     _load_keras_model_with_fallback,
     _require_ml,
+    validate_model_output_shape,
 )
 from .shanten_agent import ShantenAgent
 from env import mahjong_v0
@@ -180,9 +182,8 @@ def _ensure_parent_dir(path: str | os.PathLike[str]) -> Path:
 # ``_TILE_AXIS_BLOCKS`` in sync with ``tile_axis_model_param_count`` below.
 _TILE_AXIS_CHANNELS = 128
 _TILE_AXIS_BLOCKS = 8
-SUPPORTED_MODEL_OUTPUT_DIMS = (mahjong_v0.NUM_TILE_ACTIONS, mahjong_v0.ACTION_SPACE_SIZE)
 _MASK_NEG_INF = -1e9
-_CUSTOM_OBJECTS_CACHE: dict[int, dict[str, Any]] = {}
+_CUSTOM_OBJECTS_ATTR = "_mahjongai_masked_custom_objects"
 
 
 def _get_masked_custom_objects(keras_module: Any) -> dict[str, Any]:
@@ -194,8 +195,7 @@ def _get_masked_custom_objects(keras_module: Any) -> dict[str, Any]:
     and zero gradient while keeping standard Keras ``.keras`` serialization
     (no Python ``Lambda`` layers).
     """
-    cache_key = id(keras_module)
-    cached = _CUSTOM_OBJECTS_CACHE.get(cache_key)
+    cached = getattr(keras_module, _CUSTOM_OBJECTS_ATTR, None)
     if cached is not None:
         return cached
 
@@ -234,7 +234,10 @@ def _get_masked_custom_objects(keras_module: Any) -> dict[str, Any]:
         "masked_softmax_crossentropy": masked_softmax_crossentropy,
         "categorical_accuracy": categorical_accuracy,
     }
-    _CUSTOM_OBJECTS_CACHE[cache_key] = objects
+    try:
+        setattr(keras_module, _CUSTOM_OBJECTS_ATTR, objects)
+    except (AttributeError, TypeError):
+        pass
     return objects
 
 
@@ -255,7 +258,7 @@ def tile_axis_model_param_count(output_dim: int = mahjong_v0.ACTION_SPACE_SIZE) 
     def batchnorm(fan: int) -> int:
         return 2 * fan  # gamma + beta
 
-    params = conv1d(input_planes, channels, 3) + batchnorm(channels)
+    params = conv1d(input_planes, channels, 3)  # stem Conv1D (no BatchNorm)
     block = 2 * conv1d(channels, channels, 3) + 2 * batchnorm(channels)
     params += _TILE_AXIS_BLOCKS * block
     params += conv1d(2 * channels, channels, 1)  # context fusion
@@ -310,22 +313,54 @@ def create_discard_model(output_dim: int = mahjong_v0.ACTION_SPACE_SIZE):
     return model
 
 
-def _validate_model_output_shape(model: Any, source_path: Path) -> int | None:
-    output_shape = getattr(model, "output_shape", None)
-    if output_shape is None:
+def _is_softmax_output_layer(layer: Any) -> bool:
+    if type(layer).__name__.lower() == "softmax":
+        return True
+    activation = getattr(layer, "activation", None)
+    if activation == "softmax" or getattr(activation, "__name__", None) == "softmax":
+        return True
+    get_config = getattr(layer, "get_config", None)
+    if callable(get_config):
+        try:
+            cfg = get_config()
+        except (TypeError, ValueError, AttributeError):
+            cfg = None
+        if isinstance(cfg, dict) and cfg.get("activation") == "softmax":
+            return True
+    return False
+
+
+def _extract_loss_name(loss: Any) -> str | None:
+    if loss is None:
         return None
-    valid = (
-        isinstance(output_shape, tuple)
-        and len(output_shape) == 2
-        and output_shape[1] in SUPPORTED_MODEL_OUTPUT_DIMS
-    )
-    if not valid:
+    if isinstance(loss, (list, tuple)) and len(loss) == 1:
+        loss = loss[0]
+    elif isinstance(loss, dict) and len(loss) == 1:
+        loss = next(iter(loss.values()))
+    if isinstance(loss, str):
+        return loss
+    return getattr(loss, "__name__", None) or getattr(loss, "name", None) or type(loss).__name__
+
+
+def _validate_resumed_model_contract(model: Any, source_path: Path) -> None:
+    """Reject resuming legacy Softmax / unmasked-loss checkpoints under masked-logits training."""
+    layers = getattr(model, "layers", None)
+    if isinstance(layers, Sequence) and len(layers) > 0 and _is_softmax_output_layer(layers[-1]):
         raise ValueError(
-            f"Model at {source_path} has incompatible output_shape {output_shape!r}; "
-            f"expected (None, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS} "
-            "(legacy 34-action discard or unified 39-action policy per ADR-0001)."
+            f"Model at {source_path} ends with a legacy Softmax output layer, which is "
+            "incompatible with masked-logits training (issue #91). Pass --fresh to train a "
+            "new linear-logits policy checkpoint from scratch."
         )
-    return int(output_shape[1])
+    loss_name = _extract_loss_name(getattr(model, "loss", None))
+    if loss_name is not None and not (
+        loss_name == "masked_softmax_crossentropy"
+        or loss_name.endswith(">masked_softmax_crossentropy")
+    ):
+        raise ValueError(
+            f"Model at {source_path} was compiled with incompatible legacy loss {loss_name!r}; "
+            "masked-logits training expects 'masked_softmax_crossentropy' with packed "
+            "[target, action_mask] targets. Pass --fresh to train a new checkpoint from scratch."
+        )
 
 
 def _validate_model_input_shape(model: Any, source_path: Path) -> None:
@@ -352,7 +387,7 @@ def load_model(path: str | os.PathLike[str] = DEFAULT_MODEL_PATH):
     if target.exists():
         model = _load_keras_model_with_fallback(target, keras)
         _validate_model_input_shape(model, target)
-        _validate_model_output_shape(model, target)
+        validate_model_output_shape(model, source=target)
         return model
     return create_discard_model()
 
@@ -687,12 +722,14 @@ def train(
         load_source = last_checkpoint_path if last_checkpoint_path.exists() else model_target
         if load_source.exists():
             discard_model = load_model(load_source)
-            loaded_out_dim = _validate_model_output_shape(discard_model, load_source)
+            output_shape = getattr(discard_model, "output_shape", None)
+            loaded_out_dim = int(output_shape[1]) if output_shape is not None else None
             if loaded_out_dim is not None and loaded_out_dim != label_dim:
                 raise ValueError(
                     f"Model at {load_source} has output_dim={loaded_out_dim}, which does not match "
                     f"dataset label_dim={label_dim}. Pass --fresh to train a new {label_dim}-action model."
                 )
+            _validate_resumed_model_contract(discard_model, load_source)
         else:
             discard_model = create_discard_model(output_dim=label_dim)
 

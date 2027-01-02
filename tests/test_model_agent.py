@@ -357,6 +357,40 @@ class TestModelAgentInferencePath(unittest.TestCase):
         with self.assertRaises(TypeError):
             policy.action(agent="player_0", observation_space=obs)
 
+    def test_callable_model_passes_training_false_when_supported(self):
+        seen_training = []
+        scores = np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.float32)
+        scores[int(Tile.C5)] = 0.7
+
+        class _TrainingAwareModel:
+            def __call__(self, x, training=None):
+                seen_training.append(training)
+                return scores.reshape((1, -1))
+
+        policy = ModelAgent.__new__(ModelAgent)
+        policy.discard_model = _TrainingAwareModel()
+        obs = make_discard_obs(legal_tiles=[Tile.C5])
+        result = policy.action(agent="player_0", observation_space=obs)
+        self.assertEqual(seen_training, [False])
+        self.assertEqual(int(np.argmax(result)), int(Tile.C5))
+
+    def test_build_inference_fn_propagates_non_type_error_from_tf_probe(self):
+        import sys
+        import types
+
+        fake_tf = types.ModuleType("tensorflow")
+        fake_tf.function = lambda fn: fn
+
+        class _BrokenShapeModel:
+            def __call__(self, x, training=False):
+                raise ValueError("incompatible input shape")
+
+        policy = ModelAgent.__new__(ModelAgent)
+        policy.discard_model = _BrokenShapeModel()
+        with mock.patch.dict(sys.modules, {"tensorflow": fake_tf}):
+            with self.assertRaisesRegex(ValueError, "incompatible input shape"):
+                policy._build_inference_fn()
+
 
 if __name__ == "__main__":
     unittest.main()
