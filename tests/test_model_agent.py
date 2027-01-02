@@ -14,7 +14,7 @@ import numpy as np
 from agent import ModelAgent, run_in_agent
 from env import mahjong_v0
 from mahjong import Tile
-from tests._agent_fakes import make_call_obs, make_discard_obs, make_model_agent
+from tests._agent_fakes import CallableStubModel, make_call_obs, make_discard_obs, make_model_agent
 
 
 class TestModelAgentInit(unittest.TestCase):
@@ -213,6 +213,46 @@ class TestModelAgentAction(unittest.TestCase):
         state = run_in_agent(policy, seed=0)
         self.assertGreater(state["move_count"], 0)
         self.assertGreater(stub.calls, len(degenerate_outputs))
+
+
+class TestModelAgentInferencePath(unittest.TestCase):
+    """Issue #88: fast direct inference with graceful predict fallback."""
+
+    def test_callable_model_uses_direct_call_and_ignores_predict(self):
+        scores = np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.float32)
+        scores[int(Tile.C5)] = 0.7
+        model = CallableStubModel([scores], with_predict=True)
+        policy = ModelAgent.__new__(ModelAgent)
+        policy.discard_model = model
+
+        obs = make_discard_obs(legal_tiles=[Tile.C5])
+        result = policy.action(agent="player_0", observation_space=obs)
+
+        self.assertEqual(model.calls, 1)
+        self.assertEqual(model.predict_calls, 0)
+        self.assertEqual(int(np.argmax(result)), int(Tile.C5))
+        # The compiled callable is resolved once and reused across steps.
+        self.assertIsNotNone(policy._inference_fn)
+        policy.action(agent="player_0", observation_space=obs)
+        self.assertEqual(model.calls, 2)
+
+    def test_predict_only_model_falls_back_to_predict(self):
+        scores = np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.float32)
+        scores[int(Tile.D3)] = 0.4
+        policy, stub = make_model_agent(scores)
+
+        obs = make_discard_obs(legal_tiles=[Tile.D3])
+        result = policy.action(agent="player_0", observation_space=obs)
+
+        self.assertEqual(stub.calls, 1)
+        self.assertEqual(int(np.argmax(result)), int(Tile.D3))
+
+    def test_model_without_call_or_predict_raises(self):
+        policy = ModelAgent.__new__(ModelAgent)
+        policy.discard_model = object()
+        obs = make_discard_obs(legal_tiles=[Tile.C5])
+        with self.assertRaises(TypeError):
+            policy.action(agent="player_0", observation_space=obs)
 
 
 if __name__ == "__main__":

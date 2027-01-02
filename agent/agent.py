@@ -163,26 +163,74 @@ def _ensure_parent_dir(path: str | os.PathLike[str]) -> Path:
     return target
 
 
-def create_discard_model():
+# Tile-axis backbone geometry (issue #88). Keep ``_TILE_AXIS_CHANNELS`` and
+# ``_TILE_AXIS_BLOCKS`` in sync with ``tile_axis_model_param_count`` below.
+_TILE_AXIS_CHANNELS = 128
+_TILE_AXIS_BLOCKS = 8
+
+
+def tile_axis_model_param_count(output_dim: int = mahjong_v0.NUM_TILE_ACTIONS) -> int:
+    """Analytic trainable-parameter count of :func:`create_discard_model`.
+
+    Mirrors the tile-axis architecture (stem Conv1D, residual blocks, global
+    context fusion, per-tile projection, output dense) so the < 1.5M budget can
+    be asserted without importing TensorFlow/Keras.
+    """
+    channels = _TILE_AXIS_CHANNELS
+    input_planes = mahjong_v0.OBSERVATION_SHAPE[0]
+    tile_axis_len = mahjong_v0.OBSERVATION_SHAPE[1]
+
+    def conv1d(fan_in: int, fan_out: int, kernel: int) -> int:
+        return kernel * fan_in * fan_out + fan_out  # weights + bias
+
+    def batchnorm(fan: int) -> int:
+        return 2 * fan  # gamma + beta
+
+    params = conv1d(input_planes, channels, 3) + batchnorm(channels)
+    block = 2 * conv1d(channels, channels, 3) + 2 * batchnorm(channels)
+    params += _TILE_AXIS_BLOCKS * block
+    params += conv1d(2 * channels, channels, 1)  # context fusion
+    params += conv1d(channels, 1, 1)  # per-tile projection
+    params += output_dim * tile_axis_len + output_dim  # output dense
+    return params
+
+
+def create_discard_model(output_dim: int = mahjong_v0.NUM_TILE_ACTIONS):
+    """Lightweight tile-axis discard model (issue #88).
+
+    Transposes the ``(26, 34)`` seat-relative observation onto the tile axis and
+    runs suit-agnostic ``Conv1D`` residual blocks with global context fusion,
+    projecting one probability per tile. Uses only standard Keras layers so the
+    saved ``.keras`` archive stays deserializable across versions. ``output_dim``
+    defaults to the 34 discard classes (issue #91 extends it to 39 actions).
+    """
     keras, _dataset = _require_ml()
     layers = keras.layers
     Model = keras.Model
+    channels = _TILE_AXIS_CHANNELS
     inputs = layers.Input(shape=mahjong_v0.OBSERVATION_SHAPE)
-    reshape = layers.Reshape((*mahjong_v0.OBSERVATION_SHAPE, 1))(inputs)
-    conv2d_1 = layers.Conv2D(256, (4, 1))(reshape)
-    state = conv2d_1
-    for _ in range(50):
-        conv2d_2 = layers.Conv2D(256, (3, 1), strides=1, padding="same")(state)
-        batch_norm_1 = layers.BatchNormalization()(conv2d_2)
-        activation = layers.ReLU()(batch_norm_1)
-        conv2d_3 = layers.Conv2D(256, (3, 1), padding="same")(activation)
-        batch_norm_2 = layers.BatchNormalization()(conv2d_3)
-        state = layers.add([state, batch_norm_2])
+    state = layers.Permute((2, 1))(inputs)  # (34, 26): tile-axis sequences
+    state = layers.Conv1D(channels, 3, padding="same", activation="relu")(state)
+    for _ in range(_TILE_AXIS_BLOCKS):
+        skip = state
+        hidden = layers.Conv1D(channels, 3, padding="same")(state)
+        hidden = layers.BatchNormalization()(hidden)
+        hidden = layers.ReLU()(hidden)
+        hidden = layers.Conv1D(channels, 3, padding="same")(hidden)
+        hidden = layers.BatchNormalization()(hidden)
+        state = layers.add([skip, hidden])
         state = layers.ReLU()(state)
-    conv2d_4 = layers.Conv2D(1, (1, 1))(state)
-    flatten = layers.Flatten()(conv2d_4)
+    # Global context fusion: broadcast the mean tile-axis state back onto every
+    # tile position so local convolutions can condition on hand-wide context.
+    context = layers.GlobalAveragePooling1D()(state)
+    context = layers.RepeatVector(mahjong_v0.OBSERVATION_SHAPE[1])(context)
+    state = layers.Concatenate()([state, context])
+    state = layers.Conv1D(channels, 1, activation="relu")(state)
+    # Per-tile projection -> one score per tile.
+    state = layers.Conv1D(1, 1)(state)
+    flatten = layers.Flatten()(state)
     dropout = layers.Dropout(0.2)(flatten)
-    dense = layers.Dense(mahjong_v0.NUM_TILE_ACTIONS)(dropout)
+    dense = layers.Dense(output_dim)(dropout)
     outputs = layers.Softmax(dtype="float32")(dense)
     model = Model(inputs=inputs, outputs=outputs)
     return model

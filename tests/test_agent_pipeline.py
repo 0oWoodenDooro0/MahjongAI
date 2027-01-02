@@ -33,6 +33,23 @@ class _TensorNode:
         self.parents = parents
 
 
+def _collect_nodes(node, seen=None, visited=None) -> list:
+    """Depth-first (topological) list of fake Keras graph nodes, Input first.
+
+    Shared nodes (e.g. residual skip connections) are visited once.
+    """
+    if seen is None:
+        seen = []
+        visited = set()
+    if id(node) in visited:
+        return seen
+    visited.add(id(node))
+    for parent in node.parents:
+        _collect_nodes(parent, seen, visited)
+    seen.append(node)
+    return seen
+
+
 _UNSET_INPUT_SHAPE = object()
 
 
@@ -92,9 +109,14 @@ def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
             return _TensorNode("Input", args, kwargs, [])
 
         Reshape = staticmethod(_layer_factory("Reshape"))
+        Permute = staticmethod(_layer_factory("Permute"))
+        Conv1D = staticmethod(_layer_factory("Conv1D"))
         Conv2D = staticmethod(_layer_factory("Conv2D"))
         BatchNormalization = staticmethod(_layer_factory("BatchNormalization"))
         ReLU = staticmethod(_layer_factory("ReLU"))
+        GlobalAveragePooling1D = staticmethod(_layer_factory("GlobalAveragePooling1D"))
+        RepeatVector = staticmethod(_layer_factory("RepeatVector"))
+        Concatenate = staticmethod(_layer_factory("Concatenate"))
         Flatten = staticmethod(_layer_factory("Flatten"))
         Dense = staticmethod(_layer_factory("Dense"))
         Dropout = staticmethod(_layer_factory("Dropout"))
@@ -1142,6 +1164,38 @@ class DiscardModelArchitectureTest(unittest.TestCase):
 
         self.assertEqual(model.inputs.op, "Input")
         self.assertEqual(model.inputs.kwargs["shape"], mahjong_v0.OBSERVATION_SHAPE)
+
+    def test_model_is_lightweight_tile_axis_backbone(self):
+        fake_keras, _ = _make_fake_keras()
+        with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+            model = create_discard_model()
+
+        nodes = _collect_nodes(model.outputs)
+        ops = [node.op for node in nodes]
+        self.assertEqual(model.inputs.op, "Input")
+        self.assertEqual(model.inputs.kwargs["shape"], mahjong_v0.OBSERVATION_SHAPE)
+        # Input -> Permute((2, 1)) onto the tile axis -> Conv1D stem.
+        permute_node = nodes[1]
+        self.assertEqual(permute_node.op, "Permute")
+        self.assertEqual(permute_node.args, ((2, 1),))
+        stem = nodes[2]
+        self.assertEqual(stem.op, "Conv1D")
+        self.assertEqual(stem.args[0], agent_module._TILE_AXIS_CHANNELS)
+        self.assertEqual(stem.kwargs.get("padding"), "same")
+
+        # Stem + 2 convs per residual block + fusion + per-tile projection.
+        self.assertEqual(ops.count("Conv1D"), 2 * agent_module._TILE_AXIS_BLOCKS + 3)
+        self.assertEqual(ops.count("Conv1D"), 2 * agent_module._TILE_AXIS_BLOCKS + 3)
+        self.assertIn("GlobalAveragePooling1D", ops)
+        self.assertIn("RepeatVector", ops)
+        self.assertIn("Concatenate", ops)
+        self.assertNotIn("Conv2D", ops)
+
+    def test_tile_axis_param_count_within_budget(self):
+        count = agent_module.tile_axis_model_param_count()
+        self.assertLess(count, 1_500_000)
+        # 39-action extension (#91) stays within budget as well.
+        self.assertLess(agent_module.tile_axis_model_param_count(output_dim=39), 1_500_000)
 
     def test_load_model_loads_existing_checkpoint_or_creates_new(self):
         fake_keras, tracker = _make_fake_keras()
