@@ -24,7 +24,9 @@ import tarfile
 import tempfile
 
 from agent.agent import (
+    EPISODES_FILENAME,
     LAST_CHECKPOINT_FILENAME,
+    MASKS_FILENAME,
     TRAINING_STATE_FILENAME,
 )
 from agent.train_pipeline import (
@@ -44,6 +46,8 @@ _RESCUE_ARTIFACT_FILENAMES = (
     "discard_model.keras",
     "discard_data.npy",
     "discard_labels.npy",
+    MASKS_FILENAME,
+    EPISODES_FILENAME,
 )
 
 _AUTH_ERROR_PATTERN = re.compile(
@@ -611,7 +615,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reuse-data",
         action="store_true",
-        help="Reuse existing discard_data.npy and discard_labels.npy (uploaded from --output-dir).",
+        help=(
+            "Reuse existing discard_data.npy, discard_labels.npy, and optional "
+            f"{MASKS_FILENAME}/{EPISODES_FILENAME} (uploaded from --output-dir)."
+        ),
     )
     parser.add_argument(
         "--resume",
@@ -626,7 +633,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--download-data",
         action="store_true",
-        help="Also download discard_data.npy and discard_labels.npy.",
+        help=(
+            "Also download discard_data.npy, discard_labels.npy, and optional "
+            f"{MASKS_FILENAME}/{EPISODES_FILENAME} (when present)."
+        ),
     )
     parser.add_argument(
         "--keep-session",
@@ -676,6 +686,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.reuse_data:
             for filename in ("discard_data.npy", "discard_labels.npy"):
                 upload_artifacts.append((local_out / filename, f"/content/output/{filename}"))
+            for optional_name in (MASKS_FILENAME, EPISODES_FILENAME):
+                local_optional = local_out / optional_name
+                if local_optional.is_file():
+                    upload_artifacts.append((local_optional, f"/content/output/{optional_name}"))
         if args.resume:
             local_last_ckpt = local_out / LAST_CHECKPOINT_FILENAME
             local_best_model = local_out / "discard_model.keras"
@@ -867,6 +881,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ],
                         step_label=f"Download {filename}",
                     )
+                for optional_name in (MASKS_FILENAME, EPISODES_FILENAME):
+                    opt_status, opt_detail = _download_atomic(
+                        colab_prefix=colab_prefix,
+                        session=session,
+                        remote_path=f"/content/output/{optional_name}",
+                        target_path=local_out / optional_name,
+                    )
+                    if opt_status == "not_found":
+                        print(
+                            f"[train-colab] Skipped {optional_name} "
+                            "(not found on remote VM; legacy dataset).",
+                            flush=True,
+                        )
+                    elif opt_status == "error":
+                        print(
+                            f"[train-colab] Warning: failed to download {optional_name} ({opt_detail})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
             print(f"[train-colab] Done! Trained model saved to: {local_model}", flush=True)
             return 0

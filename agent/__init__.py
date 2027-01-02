@@ -11,12 +11,14 @@ from .agent import (
     train,
 )
 from .algorithmAgent import Agent, AlgorithmAgent, ModelAgent, RandomAgent
+from .shanten_agent import ShantenAgent
 
 __all__ = [
     "Agent",
     "AlgorithmAgent",
     "ModelAgent",
     "RandomAgent",
+    "ShantenAgent",
     "average",
     "create_discard_model",
     "get_train_data_info",

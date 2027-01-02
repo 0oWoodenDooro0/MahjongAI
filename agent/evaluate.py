@@ -4,7 +4,8 @@ Produces both a Markdown summary table (``eval_report.md``) and machine-readable
 JSON report (``eval_report.json``) covering:
 1. Saved training metadata (``training_state.json`` when present).
 2. Unseen test-split offline accuracy (Raw & Masked Top-1/Top-3 + Legal-Tile Mass).
-3. Seat-rotated 4-player head-to-head matchups:
+3. Seat-rotated 4-player head-to-head matchups with parity-baseline,
+   parity-delta, and deal-in-share diagnostics.
    - ``1 ModelAgent vs 3 RandomAgent``
    - ``1 ModelAgent vs 3 AlgorithmAgent``
    - ``1 AlgorithmAgent vs 3 RandomAgent`` (teacher reference)
@@ -25,11 +26,14 @@ from typing import Any
 
 import numpy as np
 
-from agent import Agent, AlgorithmAgent, ModelAgent, RandomAgent
+from agent import Agent, AlgorithmAgent, ModelAgent, RandomAgent, ShantenAgent
 from agent.agent import (
     DEFAULT_DATA_DIR,
     DEFAULT_SPLIT_SEED,
+    SUPPORTED_MODEL_OUTPUT_DIMS,
     get_training_state_path,
+    load_action_masks,
+    load_episode_ids,
     load_training_state,
     split_indices,
 )
@@ -37,9 +41,11 @@ from agent.train_pipeline import DEFAULT_TEST_RATE, DEFAULT_VALIDATION_RATE
 from env import mahjong_v0
 from mahjong import Action
 
-DEFAULT_EVAL_EPISODES = 40
+DEFAULT_EVAL_EPISODES = 200
+DEFAULT_EVAL_OPPONENTS = "random,algorithm,shanten"
 DEFAULT_EVAL_SEED = 5000
 DEFAULT_OFFLINE_BATCH_SIZE = 32
+_OPPONENT_LABELS = {"random", "algorithm", "shanten"}
 _SELF_DRAW_HAND_SIZES = frozenset((2, 5, 8, 11, 14, 17))
 _WILSON_Z_95 = 1.959963984540054
 
@@ -75,6 +81,12 @@ class MatchupSummary:
     mean_reward: float
     avg_win_moves: float
     avg_inference_ms: float
+    opponent_wins: int
+    parity_win_rate: float
+    win_rate_delta_vs_parity: float
+    parity_mean_reward: float
+    mean_reward_delta_vs_parity: float
+    deal_in_share_of_opp_wins: float
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,6 +97,12 @@ class OfflineMetrics:
     masked_top1: float
     masked_top3: float
     legal_tile_mass: float
+    discard_samples: int = 0
+    discard_masked_top1: float | None = None
+    discard_masked_top3: float | None = None
+    call_samples: int = 0
+    call_masked_top1: float | None = None
+    call_masked_top3: float | None = None
 
 
 def wilson_interval(successes: int, total: int, z: float = _WILSON_Z_95) -> tuple[float, float]:
@@ -224,6 +242,13 @@ def evaluate_matchup(
 
     win_rate = wins / episodes
     ci_low, ci_high = wilson_interval(wins, episodes)
+    draw_rate = draws / episodes
+    mean_reward = reward_sum / episodes
+    opponent_wins = episodes - wins - draws
+    # Parity baselines for four equal random seats: one winner among four
+    # per non-draw game, and one +1 / three -1 reward split per non-draw game.
+    parity_win_rate = (1.0 - draw_rate) / 4.0
+    parity_mean_reward = -0.5 * (1.0 - draw_rate)
     return MatchupSummary(
         label=label,
         candidate=candidate_name,
@@ -240,10 +265,16 @@ def evaluate_matchup(
         win_rate_ci_low=ci_low,
         win_rate_ci_high=ci_high,
         deal_in_rate=deal_ins / episodes,
-        draw_rate=draws / episodes,
-        mean_reward=reward_sum / episodes,
+        draw_rate=draw_rate,
+        mean_reward=mean_reward,
         avg_win_moves=(sum(win_moves) / len(win_moves)) if win_moves else 0.0,
         avg_inference_ms=(sum(candidate_ms) / len(candidate_ms)) if candidate_ms else 0.0,
+        opponent_wins=opponent_wins,
+        parity_win_rate=parity_win_rate,
+        win_rate_delta_vs_parity=win_rate - parity_win_rate,
+        parity_mean_reward=parity_mean_reward,
+        mean_reward_delta_vs_parity=mean_reward - parity_mean_reward,
+        deal_in_share_of_opp_wins=(deal_ins / opponent_wins) if opponent_wins > 0 else 0.0,
     )
 
 
@@ -254,7 +285,9 @@ def select_test_split(
     test_rate: float = DEFAULT_TEST_RATE,
     validation_rate: float = DEFAULT_VALIDATION_RATE,
     seed: int = DEFAULT_SPLIT_SEED,
-) -> tuple[np.ndarray, np.ndarray]:
+    episode_ids: np.ndarray | Sequence[int] | None = None,
+    action_masks: np.ndarray | None = None,
+):
     """Slice the exact deterministic test partition used by ``agent.agent.split_data``."""
     data_arr = np.asarray(data)
     labels_arr = np.asarray(labels)
@@ -262,6 +295,13 @@ def select_test_split(
         raise ValueError(
             f"data and labels must have the same length, got {len(data_arr)} and {len(labels_arr)}"
         )
+    if action_masks is not None:
+        masks_arr = np.asarray(action_masks)
+        if len(masks_arr) != len(labels_arr):
+            raise ValueError(
+                f"action_masks and labels must have the same length, got "
+                f"{len(masks_arr)} and {len(labels_arr)}"
+            )
     if not math.isfinite(test_rate) or test_rate <= 0:
         raise ValueError(f"test_rate must be finite and > 0, got {test_rate}")
 
@@ -270,8 +310,28 @@ def select_test_split(
         test_rate=test_rate,
         validation_rate=validation_rate,
         seed=seed,
+        episode_ids=episode_ids,
     )
+    if action_masks is not None:
+        return data_arr[test_idx], labels_arr[test_idx], masks_arr[test_idx]
     return data_arr[test_idx], labels_arr[test_idx]
+
+
+def _scores_to_probabilities(preds: np.ndarray) -> np.ndarray:
+    """Convert raw logits to probabilities via row-wise softmax; pass through valid prob rows."""
+    finite_preds = np.where(np.isfinite(preds), preds, 0.0)
+    row_sums = np.sum(finite_preds, axis=1)
+    if np.all(finite_preds >= 0.0) and np.all(
+        (row_sums == 0.0) | np.isclose(row_sums, 1.0, atol=1e-3)
+    ):
+        return np.clip(finite_preds, 0.0, None)
+    shifted = np.where(np.isfinite(preds), preds, -np.inf)
+    row_max = np.max(shifted, axis=1, keepdims=True)
+    row_max = np.where(np.isfinite(row_max), row_max, 0.0)
+    exp_scores = np.exp(shifted - row_max)
+    exp_scores = np.where(np.isfinite(preds), exp_scores, 0.0)
+    denom = np.sum(exp_scores, axis=1, keepdims=True)
+    return np.divide(exp_scores, denom, out=np.zeros_like(exp_scores), where=denom > 0)
 
 
 def evaluate_offline_predictions(
@@ -280,8 +340,9 @@ def evaluate_offline_predictions(
     test_y: np.ndarray,
     *,
     batch_size: int = DEFAULT_OFFLINE_BATCH_SIZE,
+    action_masks: np.ndarray | None = None,
 ) -> OfflineMetrics:
-    """Compute Raw/Masked Top-1 & Top-3 accuracy and legal-tile probability mass."""
+    """Compute Raw/Masked Top-1 & Top-3 accuracy, legal mass, and discard/call breakdown."""
     if len(test_x) == 0 or len(test_y) == 0:
         raise ValueError("Test split is empty; cannot compute offline accuracy.")
     if len(test_x) != len(test_y):
@@ -291,18 +352,35 @@ def evaluate_offline_predictions(
             f"Expected test_x shape (N, {mahjong_v0.OBSERVATION_SHAPE[0]}, "
             f"{mahjong_v0.OBSERVATION_SHAPE[1]}), got {test_x.shape}"
         )
-    if test_y.ndim != 2 or test_y.shape != (len(test_x), mahjong_v0.NUM_TILE_ACTIONS):
+    if test_y.ndim != 2 or test_y.shape[0] != len(test_x) or test_y.shape[1] not in SUPPORTED_MODEL_OUTPUT_DIMS:
         raise ValueError(
-            f"Expected test_y shape ({len(test_x)}, {mahjong_v0.NUM_TILE_ACTIONS}), got {test_y.shape}"
+            f"Expected test_y shape ({len(test_x)}, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS}, "
+            f"got {test_y.shape}"
+        )
+    action_dim = int(test_y.shape[1])
+
+    if action_masks is not None:
+        masks_arr = np.asarray(action_masks)
+        if masks_arr.shape != (len(test_x), action_dim):
+            raise ValueError(
+                f"Expected action_masks shape ({len(test_x)}, {action_dim}), got {masks_arr.shape}"
+            )
+        legal_mask = masks_arr > 0
+    elif action_dim == mahjong_v0.NUM_TILE_ACTIONS:
+        # First plane of the own concealed hand slice is the presence indicator (ADR-0002).
+        legal_mask = np.asarray(test_x[:, mahjong_v0.OBS_OWN_HAND_SLICE.start, :]) > 0
+    else:
+        raise ValueError(
+            f"action_masks is required for offline evaluation of {action_dim}-action datasets."
         )
 
     preds = np.asarray(
         model.predict(np.asarray(test_x, dtype=np.float32), batch_size=batch_size, verbose=0),
         dtype=np.float64,
     )
-    if preds.shape != (len(test_x), mahjong_v0.NUM_TILE_ACTIONS):
+    if preds.shape != (len(test_x), action_dim):
         raise ValueError(
-            f"Expected prediction shape ({len(test_x)}, {mahjong_v0.NUM_TILE_ACTIONS}), got {preds.shape}"
+            f"Expected prediction shape ({len(test_x)}, {action_dim}), got {preds.shape}"
         )
 
     true_actions = np.argmax(test_y, axis=1)
@@ -310,22 +388,27 @@ def evaluate_offline_predictions(
     raw_top1 = float(np.mean(raw_order[:, 0] == true_actions))
     raw_top3 = float(np.mean(np.any(raw_order[:, :3] == true_actions[:, None], axis=1)))
 
-    # First plane of the own concealed hand slice is the presence indicator (ADR-0002).
-    legal_mask = np.asarray(test_x[:, mahjong_v0.OBS_OWN_HAND_SLICE.start, :]) > 0
     masked_scores = np.where(legal_mask & np.isfinite(preds), preds, -np.inf)
     masked_order = np.argsort(-masked_scores, axis=1)
-    masked_top1 = float(np.mean(masked_order[:, 0] == true_actions))
-    masked_top3 = float(np.mean(np.any(masked_order[:, :3] == true_actions[:, None], axis=1)))
+    hit_top1 = masked_order[:, 0] == true_actions
+    hit_top3 = np.any(masked_order[:, :3] == true_actions[:, None], axis=1)
+    masked_top1 = float(np.mean(hit_top1))
+    masked_top3 = float(np.mean(hit_top3))
 
-    non_neg_preds = np.clip(np.where(np.isfinite(preds), preds, 0.0), 0.0, None)
-    legal_mass = np.sum(np.where(legal_mask, non_neg_preds, 0.0), axis=1)
-    total_mass = np.sum(non_neg_preds, axis=1)
+    probs = _scores_to_probabilities(preds)
+    legal_mass = np.sum(np.where(legal_mask, probs, 0.0), axis=1)
+    total_mass = np.sum(probs, axis=1)
     legal_ratio = np.divide(
         legal_mass,
         total_mass,
         out=np.zeros_like(legal_mass, dtype=np.float64),
         where=total_mass > 0,
     )
+
+    is_discard = true_actions < mahjong_v0.NUM_TILE_ACTIONS
+    is_call = ~is_discard
+    discard_samples = int(np.sum(is_discard))
+    call_samples = int(np.sum(is_call))
 
     return OfflineMetrics(
         samples=int(len(test_x)),
@@ -334,6 +417,12 @@ def evaluate_offline_predictions(
         masked_top1=masked_top1,
         masked_top3=masked_top3,
         legal_tile_mass=float(np.mean(legal_ratio)),
+        discard_samples=discard_samples,
+        discard_masked_top1=float(np.mean(hit_top1[is_discard])) if discard_samples > 0 else None,
+        discard_masked_top3=float(np.mean(hit_top3[is_discard])) if discard_samples > 0 else None,
+        call_samples=call_samples,
+        call_masked_top1=float(np.mean(hit_top1[is_call])) if call_samples > 0 else None,
+        call_masked_top3=float(np.mean(hit_top3[is_call])) if call_samples > 0 else None,
     )
 
 
@@ -366,18 +455,37 @@ def render_markdown_report(
     lines.append("")
 
     if offline is not None:
+        offline_rows = [
+            f"| Test Samples | {offline.samples:,} |",
+            f"| Raw Top-1 Accuracy | {offline.raw_top1:.2%} |",
+            f"| Raw Top-3 Accuracy | {offline.raw_top3:.2%} |",
+            f"| **Masked Top-1 Accuracy (Legal Actions)** | **{offline.masked_top1:.2%}** |",
+            f"| Masked Top-3 Accuracy (Legal Actions) | {offline.masked_top3:.2%} |",
+            f"| Legal-Action Probability Mass | {offline.legal_tile_mass:.2%} |",
+        ]
+        if offline.discard_samples > 0 and offline.discard_masked_top1 is not None:
+            offline_rows.append(
+                f"| Discard Masked Top-1 (n={offline.discard_samples:,}) | {offline.discard_masked_top1:.2%} |"
+            )
+            if offline.discard_masked_top3 is not None:
+                offline_rows.append(
+                    f"| Discard Masked Top-3 (n={offline.discard_samples:,}) | {offline.discard_masked_top3:.2%} |"
+                )
+        if offline.call_samples > 0 and offline.call_masked_top1 is not None:
+            offline_rows.append(
+                f"| Call/Pass Masked Top-1 (n={offline.call_samples:,}) | {offline.call_masked_top1:.2%} |"
+            )
+            if offline.call_masked_top3 is not None:
+                offline_rows.append(
+                    f"| Call/Pass Masked Top-3 (n={offline.call_samples:,}) | {offline.call_masked_top3:.2%} |"
+                )
         lines.extend(
             [
                 "## Offline Test-Split Accuracy (vs. Teacher Labels)",
                 "",
                 "| Metric | Value |",
                 "| --- | ---: |",
-                f"| Test Samples | {offline.samples:,} |",
-                f"| Raw Top-1 Accuracy | {offline.raw_top1:.2%} |",
-                f"| Raw Top-3 Accuracy | {offline.raw_top3:.2%} |",
-                f"| **Masked Top-1 Accuracy (Legal Hand)** | **{offline.masked_top1:.2%}** |",
-                f"| Masked Top-3 Accuracy (Legal Hand) | {offline.masked_top3:.2%} |",
-                f"| Legal-Tile Probability Mass | {offline.legal_tile_mass:.2%} |",
+                *offline_rows,
                 "",
             ]
         )
@@ -400,6 +508,20 @@ def render_markdown_report(
             f"{moves_str} | {m.avg_inference_ms:.2f} ms |"
         )
     lines.append("")
+    lines.append("## Parity-Delta & Deal-In Diagnostics")
+    lines.append("")
+    lines.append(
+        "| Matchup | Parity Win Rate | Win Δ vs Parity | Parity Mean Reward | "
+        "Reward Δ vs Parity | Opp Wins | Deal-Ins | Deal-In Share of Opp Wins |"
+    )
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for m in matchups:
+        lines.append(
+            f"| {m.label} | {m.parity_win_rate:.1%} | {m.win_rate_delta_vs_parity:+.1%} | "
+            f"{m.parity_mean_reward:+.3f} | {m.mean_reward_delta_vs_parity:+.3f} | "
+            f"{m.opponent_wins} | {m.deal_ins} | {m.deal_in_share_of_opp_wins:.1%} |"
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -408,6 +530,21 @@ def _write_atomic(path: Path, content: str) -> None:
     part_path = path.with_name(f".{path.name}.part")
     part_path.write_text(content, encoding="utf-8")
     part_path.replace(path)
+
+
+def _parse_opponents(value: str) -> tuple[str, ...]:
+    """Parse a comma-separated ``--opponents`` value into validated names."""
+    names = tuple(part.strip().lower() for part in value.split(",") if part.strip())
+    if not names:
+        raise ValueError(
+            f"--opponents must list at least one of {', '.join(sorted(_OPPONENT_LABELS))}, got {value!r}"
+        )
+    unknown = [name for name in names if name not in _OPPONENT_LABELS]
+    if unknown:
+        raise ValueError(
+            f"Unknown opponent(s) {unknown}; choose from {', '.join(sorted(_OPPONENT_LABELS))}"
+        )
+    return names
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -427,6 +564,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-path", type=Path, default=None, help="Override path to discard_data.npy.")
     parser.add_argument("--labels-path", type=Path, default=None, help="Override path to discard_labels.npy.")
     parser.add_argument(
+        "--episodes-path",
+        type=Path,
+        default=None,
+        help="Override path to discard_episodes.npy (default: sibling of --data-path).",
+    )
+    parser.add_argument(
+        "--masks-path",
+        type=Path,
+        default=None,
+        help="Override path to action_masks.npy (default: sibling of --data-path).",
+    )
+    parser.add_argument(
         "--report-dir",
         type=Path,
         default=None,
@@ -437,6 +586,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_EVAL_EPISODES,
         help=f"Episodes per head-to-head matchup (default: {DEFAULT_EVAL_EPISODES}; multiples of 4 balance seats).",
+    )
+    parser.add_argument(
+        "--opponents",
+        type=str,
+        default=DEFAULT_EVAL_OPPONENTS,
+        help=(
+            "Comma-separated head-to-head opponents for ModelAgent: "
+            f"random, algorithm, shanten (default: {DEFAULT_EVAL_OPPONENTS})."
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -484,6 +642,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def _validate_args(args: argparse.Namespace) -> None:
     if args.episodes <= 0:
         raise ValueError(f"--episodes must be > 0, got {args.episodes}")
+    _parse_opponents(args.opponents)
     if args.batch_size <= 0:
         raise ValueError(f"--batch-size must be > 0, got {args.batch_size}")
     if (
@@ -545,22 +704,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw_x.ndim == 3
             and raw_x.shape[1:] == mahjong_v0.OBSERVATION_SHAPE
             and raw_y.ndim == 2
-            and raw_y.shape == (len(raw_x), mahjong_v0.NUM_TILE_ACTIONS)
+            and raw_y.shape[0] == len(raw_x)
+            and raw_y.shape[1] in SUPPORTED_MODEL_OUTPUT_DIMS
             and len(raw_x) > 0
         ):
-            test_x, test_y = select_test_split(
-                raw_x,
-                raw_y,
-                test_rate=args.test_rate,
-                validation_rate=args.validation_rate,
-                seed=args.split_seed,
+            action_dim = int(raw_y.shape[1])
+            action_masks = load_action_masks(
+                data_path=data_path,
+                masks_path=args.masks_path,
+                expected_length=len(raw_x),
+                action_dim=action_dim,
+                warning_prefix="[eval]",
             )
+            episode_ids = load_episode_ids(
+                data_path=data_path,
+                episodes_path=args.episodes_path,
+                expected_length=len(raw_x),
+                warning_prefix="[eval]",
+            )
+            if action_masks is not None:
+                test_x, test_y, test_masks = select_test_split(
+                    raw_x,
+                    raw_y,
+                    test_rate=args.test_rate,
+                    validation_rate=args.validation_rate,
+                    seed=args.split_seed,
+                    episode_ids=episode_ids,
+                    action_masks=action_masks,
+                )
+            else:
+                test_x, test_y = select_test_split(
+                    raw_x,
+                    raw_y,
+                    test_rate=args.test_rate,
+                    validation_rate=args.validation_rate,
+                    seed=args.split_seed,
+                    episode_ids=episode_ids,
+                )
+                test_masks = None
             if len(test_x) > 0:
                 offline = evaluate_offline_predictions(
                     model_agent.discard_model,
                     test_x,
                     test_y,
                     batch_size=args.batch_size,
+                    action_masks=test_masks,
                 )
         else:
             print(
@@ -575,28 +763,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     rotate_seats = not args.no_seat_rotation
+    opponent_names = _parse_opponents(args.opponents)
     algo_agent = AlgorithmAgent()
     random_agent = RandomAgent()
+    shanten_agent = ShantenAgent()
+    opponent_instances = {
+        "random": ("RandomAgent", random_agent),
+        "algorithm": ("AlgorithmAgent", algo_agent),
+        "shanten": ("ShantenAgent", shanten_agent),
+    }
 
-    matchups = [
-        evaluate_matchup(
-            candidate_name="ModelAgent",
-            candidate_agent=model_agent,
-            opponent_name="RandomAgent",
-            opponent_agent=random_agent,
-            episodes=args.episodes,
-            seed=args.seed,
-            rotate_seats=rotate_seats,
-        ),
-        evaluate_matchup(
-            candidate_name="ModelAgent",
-            candidate_agent=model_agent,
-            opponent_name="AlgorithmAgent",
-            opponent_agent=algo_agent,
-            episodes=args.episodes,
-            seed=args.seed,
-            rotate_seats=rotate_seats,
-        ),
+    matchups = []
+    for opponent_key in opponent_names:
+        opponent_name, opponent_instance = opponent_instances[opponent_key]
+        matchups.append(
+            evaluate_matchup(
+                candidate_name="ModelAgent",
+                candidate_agent=model_agent,
+                opponent_name=opponent_name,
+                opponent_agent=opponent_instance,
+                episodes=args.episodes,
+                seed=args.seed,
+                rotate_seats=rotate_seats,
+            )
+        )
+    matchups.append(
         evaluate_matchup(
             candidate_name="AlgorithmAgent",
             candidate_agent=algo_agent,
@@ -605,8 +796,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             episodes=args.episodes,
             seed=args.seed,
             rotate_seats=rotate_seats,
-        ),
-    ]
+        )
+    )
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     md_report = render_markdown_report(

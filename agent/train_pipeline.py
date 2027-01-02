@@ -25,13 +25,21 @@ from agent import (
     AlgorithmAgent,
     ModelAgent,
     RandomAgent,
+    ShantenAgent,
     get_train_data_info,
     load_np_data,
     make_train_data,
     run_agent_in_times,
     train,
 )
-from agent.agent import DEFAULT_DATA_DIR, DEFAULT_SPLIT_SEED, get_last_checkpoint_path
+from agent.agent import (
+    DEFAULT_DATA_DIR,
+    DEFAULT_SPLIT_SEED,
+    SUPPORTED_MODEL_OUTPUT_DIMS,
+    get_last_checkpoint_path,
+    load_action_masks,
+    load_episode_ids,
+)
 from env import mahjong_v0
 
 DEFAULT_EPISODES = 2000
@@ -73,10 +81,17 @@ def _build_teacher(agent_name: str) -> Agent:
         return AlgorithmAgent()
     if agent_name == "random":
         return RandomAgent()
+    if agent_name == "shanten":
+        return ShantenAgent()
     raise ValueError(f"Unsupported teacher agent: {agent_name!r}")
 
 
-def _validate_dataset_files(data_path: Path, labels_path: Path) -> None:
+def _validate_dataset_files(
+    data_path: Path,
+    labels_path: Path,
+    episodes_path: Path | None = None,
+    masks_path: Path | None = None,
+) -> int:
     missing = [str(p) for p in (data_path, labels_path) if not p.exists()]
     if missing:
         raise FileNotFoundError(f"Required dataset file(s) not found: {', '.join(missing)}")
@@ -89,13 +104,32 @@ def _validate_dataset_files(data_path: Path, labels_path: Path) -> None:
             f"(N, {mahjong_v0.OBSERVATION_SHAPE[0]}, {mahjong_v0.OBSERVATION_SHAPE[1]}), "
             f"got {data.shape}. Regenerate data without --reuse-data/--skip-generate."
         )
-    if labels.ndim != 2 or labels.shape != (len(data), mahjong_v0.NUM_TILE_ACTIONS):
+    if (
+        labels.ndim != 2
+        or labels.shape[0] != len(data)
+        or labels.shape[1] not in SUPPORTED_MODEL_OUTPUT_DIMS
+    ):
         raise ValueError(
             f"Dataset labels shape mismatch at {labels_path}: expected "
-            f"({len(data)}, {mahjong_v0.NUM_TILE_ACTIONS}), got {labels.shape}."
+            f"({len(data)}, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS}, got {labels.shape}."
         )
     if len(data) == 0:
-        raise ValueError(f"Dataset at {data_path} is empty (0 discard samples).")
+        raise ValueError(f"Dataset at {data_path} is empty (0 samples).")
+    label_dim = int(labels.shape[1])
+    load_action_masks(
+        data_path=data_path,
+        masks_path=masks_path,
+        expected_length=len(data),
+        action_dim=label_dim,
+        warning_prefix="[train]",
+    )
+    load_episode_ids(
+        data_path=data_path,
+        episodes_path=episodes_path,
+        expected_length=len(data),
+        warning_prefix="[train]",
+    )
+    return label_dim
 
 
 def add_shared_training_args(
@@ -113,7 +147,7 @@ def add_shared_training_args(
     )
     parser.add_argument(
         "--agent",
-        choices=("algorithm", "random"),
+        choices=("algorithm", "random", "shanten"),
         default="algorithm",
         help="Teacher policy for generating discard demonstrations (default: algorithm).",
     )
@@ -184,6 +218,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--data-path", type=Path, default=None, help="Override path for discard_data.npy.")
     parser.add_argument("--labels-path", type=Path, default=None, help="Override path for discard_labels.npy.")
+    parser.add_argument(
+        "--episodes-path",
+        type=Path,
+        default=None,
+        help="Override path for discard_episodes.npy (default: sibling of --data-path).",
+    )
+    parser.add_argument(
+        "--masks-path",
+        type=Path,
+        default=None,
+        help="Override path for action_masks.npy (default: sibling of --data-path).",
+    )
     parser.add_argument("--model-path", type=Path, default=None, help="Override path for discard_model.keras.")
     parser.add_argument("--log-dir", type=Path, default=None, help="Override directory for TensorBoard logs.")
 
@@ -246,6 +292,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_dir: Path = args.output_dir
     data_path: Path = args.data_path or (output_dir / "discard_data.npy")
     labels_path: Path = args.labels_path or (output_dir / "discard_labels.npy")
+    episodes_path: Path | None = args.episodes_path
+    masks_path: Path | None = args.masks_path
     model_path: Path = args.model_path or (output_dir / "discard_model.keras")
     log_dir: Path = args.log_dir or (output_dir / "logs")
 
@@ -267,14 +315,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             teacher,
             data_path=data_path,
             labels_path=labels_path,
+            episodes_path=episodes_path,
+            masks_path=masks_path,
             times=args.episodes,
             seed=args.seed,
         )
-    _validate_dataset_files(data_path, labels_path)
+    label_dim = _validate_dataset_files(
+        data_path,
+        labels_path,
+        episodes_path=episodes_path,
+        masks_path=masks_path,
+    )
 
     # Stage 2: Dataset label summary
     print("[train] Stage 2/4: Dataset label distribution summary")
-    get_train_data_info(load_np_data(labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS)))
+    get_train_data_info(load_np_data(labels_path, (0, label_dim)))
 
     if args.skip_train:
         print("[train] --skip-train set; stopping before model training.")
@@ -291,6 +346,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     train(
         data_path=data_path,
         labels_path=labels_path,
+        episodes_path=episodes_path,
+        masks_path=masks_path,
         lr=args.lr,
         epochs=args.epochs,
         batch_size=args.batch_size,

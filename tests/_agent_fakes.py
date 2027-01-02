@@ -80,9 +80,38 @@ class StubModel:
         else:
             idx = min(self.calls, len(self._outputs) - 1)
         self.calls += 1
-        return np.asarray(self._outputs[idx], dtype=np.float32).reshape(
-            (1, mahjong_v0.NUM_TILE_ACTIONS)
-        )
+        arr = np.asarray(self._outputs[idx], dtype=np.float32).reshape(-1)
+        return arr.reshape((1, arr.size))
+
+
+class CallableStubModel:
+    """Model double exposing ``__call__`` (and optionally ``predict``).
+
+    Exercises ModelAgent's direct-inference path without TensorFlow (issue #88).
+    """
+
+    def __init__(self, outputs, *, cycle: bool = False, with_predict: bool = False):
+        self._outputs = list(outputs)
+        self._cycle = cycle
+        self.with_predict = with_predict
+        self.calls = 0
+        self.predict_calls = 0
+
+    def __call__(self, x, training=None):
+        self.calls += 1
+        return self._next_output()
+
+    def predict(self, x, verbose=0):
+        self.predict_calls += 1
+        return self._next_output()
+
+    def _next_output(self):
+        if self._cycle:
+            idx = self.calls % len(self._outputs)
+        else:
+            idx = min(self.calls - 1, len(self._outputs) - 1)
+        arr = np.asarray(self._outputs[idx], dtype=np.float32).reshape(-1)
+        return arr.reshape((1, arr.size))
 
 
 def make_model_agent(*outputs, cycle: bool = False) -> tuple[ModelAgent, StubModel]:
