@@ -519,10 +519,14 @@ class ColabGpuFallbackTest(unittest.TestCase):
                 (out_dir / "discard_labels.npy").read_bytes(),
                 b"saved:/content/output/discard_labels.npy",
             )
+            self.assertEqual(
+                (out_dir / "discard_episodes.npy").read_bytes(),
+                b"saved:/content/output/discard_episodes.npy",
+            )
 
         download_indices = [i for i, cmd in enumerate(calls) if "download" in cmd]
         stop_indices = [i for i, cmd in enumerate(calls) if "stop" in cmd]
-        self.assertEqual(len(download_indices), 5)
+        self.assertEqual(len(download_indices), 6)
         self.assertEqual(len(stop_indices), 1)
         self.assertLess(max(download_indices), stop_indices[0])
         out_text = stdout_buf.getvalue()
@@ -819,6 +823,94 @@ class ColabGpuFallbackTest(unittest.TestCase):
                 "/content/output/training_state.json",
             ],
         )
+
+    def test_main_reuse_data_uploads_episodes_file_when_present(self):
+        from agent import colab_train
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if "download" in cmd:
+                Path(cmd[-1]).write_bytes(b"downloaded")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            (out_dir / "discard_data.npy").write_bytes(b"data")
+            (out_dir / "discard_labels.npy").write_bytes(b"labels")
+            (out_dir / "discard_episodes.npy").write_bytes(b"episodes")
+
+            with (
+                mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = colab_train.main(
+                    [
+                        "--session",
+                        "mahjong-ep-upload",
+                        "--output-dir",
+                        tmp_dir,
+                        "--reuse-data",
+                    ]
+                )
+
+        self.assertEqual(rc, 0)
+        setup_idx = next(i for i, cmd in enumerate(calls) if "exec" in cmd and "--env" not in cmd)
+        train_idx = next(i for i, cmd in enumerate(calls) if "exec" in cmd and "--env" in cmd)
+        artifact_uploads = [cmd[-1] for cmd in calls[setup_idx + 1 : train_idx] if "upload" in cmd]
+        self.assertEqual(
+            artifact_uploads,
+            [
+                "/content/output/discard_data.npy",
+                "/content/output/discard_labels.npy",
+                "/content/output/discard_episodes.npy",
+            ],
+        )
+
+    def test_main_download_data_downloads_episodes_and_tolerates_legacy_404(self):
+        from agent import colab_train
+
+        for has_episodes in (True, False):
+            with self.subTest(has_episodes=has_episodes):
+                def _fake_run(cmd, *, _has_episodes=has_episodes, **kwargs):
+                    if "download" in cmd:
+                        remote_path, local_path = cmd[-2], Path(cmd[-1])
+                        if remote_path.endswith("discard_episodes.npy") and not _has_episodes:
+                            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
+                        local_path.write_bytes(f"dl:{remote_path}".encode())
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    out_dir = Path(tmp_dir)
+                    with (
+                        mock.patch("agent.colab_train.shutil.which", return_value="/usr/bin/colab"),
+                        mock.patch("agent.colab_train.provision_session", return_value="T4"),
+                        mock.patch("agent.colab_train.subprocess.run", side_effect=_fake_run),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        rc = colab_train.main(
+                            [
+                                "--session",
+                                "mahjong-ep-download",
+                                "--output-dir",
+                                tmp_dir,
+                                "--download-data",
+                            ]
+                        )
+
+                    self.assertEqual(rc, 0)
+                    self.assertTrue((out_dir / "discard_data.npy").exists())
+                    self.assertTrue((out_dir / "discard_labels.npy").exists())
+                    ep_path = out_dir / "discard_episodes.npy"
+                    if has_episodes:
+                        self.assertEqual(ep_path.read_bytes(), b"dl:/content/output/discard_episodes.npy")
+                    else:
+                        self.assertFalse(ep_path.exists())
 
     def test_download_atomic_fails_when_cli_exits_zero_without_writing_file(self):
         from agent import colab_train

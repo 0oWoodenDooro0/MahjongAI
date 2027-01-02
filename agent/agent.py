@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, Sequence, SupportsIndex
 
 import numpy as np
@@ -22,12 +23,18 @@ from mahjong import Action
 DEFAULT_DATA_DIR = Path("data")
 DEFAULT_DATA_PATH = DEFAULT_DATA_DIR / "discard_data.npy"
 DEFAULT_LABELS_PATH = DEFAULT_DATA_DIR / "discard_labels.npy"
+EPISODES_FILENAME = "discard_episodes.npy"
+DEFAULT_EPISODES_PATH = DEFAULT_DATA_DIR / EPISODES_FILENAME
 DEFAULT_MODEL_PATH = DEFAULT_DATA_DIR / "discard_model.keras"
 DEFAULT_LOG_DIR = DEFAULT_DATA_DIR / "logs"
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_SPLIT_SEED = 42
 LAST_CHECKPOINT_FILENAME = "last_checkpoint.keras"
 TRAINING_STATE_FILENAME = "training_state.json"
+
+
+def get_episodes_path(data_path: str | os.PathLike[str] = DEFAULT_DATA_PATH) -> Path:
+    return Path(data_path).with_name(EPISODES_FILENAME)
 
 
 def get_last_checkpoint_path(model_path: str | os.PathLike[str] = DEFAULT_MODEL_PATH) -> Path:
@@ -256,6 +263,37 @@ def load_np_data(path: str | os.PathLike[str], shape: SupportsIndex | Sequence[S
     return np.empty(shape=shape)
 
 
+def load_episode_ids(
+    *,
+    data_path: str | os.PathLike[str],
+    episodes_path: str | os.PathLike[str] | None,
+    expected_length: int,
+    warning_prefix: str = "[train]",
+) -> np.ndarray | None:
+    """Load and validate per-sample episode IDs, or warn and return None for legacy datasets."""
+    if episodes_path is not None:
+        target = Path(episodes_path)
+        if not target.exists():
+            raise FileNotFoundError(f"Episode IDs file not found: {target}")
+    else:
+        target = get_episodes_path(data_path)
+        if not target.exists():
+            print(
+                f"{warning_prefix} Warning: episode IDs file not found at {target}; "
+                "falling back to sample-level splitting (legacy dataset).",
+                file=sys.stderr,
+            )
+            return None
+
+    episode_ids = np.load(file=target)
+    if episode_ids.ndim != 1 or len(episode_ids) != expected_length:
+        raise ValueError(
+            f"Episode IDs shape mismatch at {target}: expected ({expected_length},), "
+            f"got {episode_ids.shape}."
+        )
+    return episode_ids
+
+
 @dataclasses.dataclass
 class _EpisodeSummary:
     win_times: int = 0
@@ -300,11 +338,15 @@ def make_train_data(
     labels_path: str | os.PathLike[str] = DEFAULT_LABELS_PATH,
     times: int = 1,
     seed: int | None = None,
+    episodes_path: str | os.PathLike[str] | None = None,
 ):
     discard_inputs: list[np.ndarray] = []
     discard_outputs: list[np.ndarray] = []
+    episode_ids_list: list[int] = []
+    next_episode_id = 0
 
     def _collect_discards(state):
+        nonlocal next_episode_id
         episode_inputs = state["discard_input"]
         episode_outputs = state["discard_output"]
         if len(episode_inputs) != len(episode_outputs):
@@ -313,20 +355,28 @@ def make_train_data(
             )
         discard_inputs.extend(episode_inputs)
         discard_outputs.extend(episode_outputs)
+        episode_ids_list.extend([next_episode_id] * len(episode_inputs))
+        next_episode_id += 1
 
     summary = _run_episodes(agent, times, seed=seed, on_episode=_collect_discards)
 
     if discard_inputs:
         discard_data = np.asarray(discard_inputs)
         discard_labels = np.asarray(discard_outputs)
+        discard_episodes = np.asarray(episode_ids_list, dtype=np.int32)
     else:
         discard_data = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
         discard_labels = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+        discard_episodes = np.empty((0,), dtype=np.int32)
 
     data_target = _ensure_parent_dir(data_path)
     labels_target = _ensure_parent_dir(labels_path)
+    episodes_target = _ensure_parent_dir(
+        get_episodes_path(data_path) if episodes_path is None else episodes_path
+    )
     np.save(data_target, discard_data)
     np.save(labels_target, discard_labels)
+    np.save(episodes_target, discard_episodes)
 
     _print_episode_summary(summary)
     print(f"{len(discard_data)=}")
@@ -349,8 +399,9 @@ def train(
     test_rate: float = 0.2,
     validation_rate: float = 0.1,
     fresh: bool = False,
+    episodes_path: str | os.PathLike[str] | None = None,
 ):
-    keras, _dataset = _require_ml()
+    keras, dataset_cls = _require_ml()
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     callbacks = keras.callbacks
@@ -366,13 +417,34 @@ def train(
 
     discard_input_data = np.asarray(discard_input_data, dtype=np.float32)
     discard_output_data = np.asarray(discard_output_data, dtype=np.float32)
+    if len(discard_input_data) != len(discard_output_data):
+        raise ValueError(
+            f"data and labels must have the same length, got "
+            f"{len(discard_input_data)} and {len(discard_output_data)}"
+        )
 
-    train_discard_dataset, validation_discard_dataset, test_discard_dataset = split_data(
-        discard_input_data,
-        discard_output_data,
+    episode_ids = load_episode_ids(
+        data_path=data_path,
+        episodes_path=episodes_path,
+        expected_length=len(discard_output_data),
+        warning_prefix="[train]",
+    )
+
+    train_idx, validation_idx, test_idx = split_indices(
+        len(discard_output_data),
         test_rate=test_rate,
         validation_rate=validation_rate,
         seed=seed,
+        episode_ids=episode_ids,
+    )
+    train_discard_dataset = dataset_cls.from_tensor_slices(
+        (discard_input_data[train_idx], discard_output_data[train_idx])
+    )
+    validation_discard_dataset = dataset_cls.from_tensor_slices(
+        (discard_input_data[validation_idx], discard_output_data[validation_idx])
+    )
+    test_discard_dataset = dataset_cls.from_tensor_slices(
+        (discard_input_data[test_idx], discard_output_data[test_idx])
     )
 
     train_discard_dataset = train_discard_dataset.shuffle(buffer_size=1024, seed=seed).batch(batch_size)
@@ -411,9 +483,9 @@ def train(
 
     initial_epoch = int(resumed_state.get("completed_epoch", 0))
     restored_best = resumed_state.get("best_val_categorical_accuracy")
-    # split_data reserves int(dataset_size * validation_rate) samples; a zero-sized
-    # validation split makes every val_categorical_accuracy callback meaningless.
-    has_validation = int(len(discard_output_data) * validation_rate) > 0
+    # Check the actual validation split size (episode-grouped splits can yield
+    # 0 validation episodes even when int(num_samples * validation_rate) > 0).
+    has_validation = len(validation_idx) > 0
     if has_validation:
         checkpoint_kwargs: dict[str, Any] = {
             "filepath": str(model_target),
@@ -501,8 +573,13 @@ def split_indices(
     test_rate: float = 0.2,
     validation_rate: float = 0.1,
     seed: int | None = DEFAULT_SPLIT_SEED,
+    episode_ids: np.ndarray | Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return deterministic disjoint ``(train_idx, validation_idx, test_idx)`` arrays."""
+    """Return deterministic disjoint ``(train_idx, validation_idx, test_idx)`` arrays.
+
+    When ``episode_ids`` is provided, whole episodes are partitioned deterministically
+    so train, validation, and test share zero episode IDs.
+    """
     if (
         not np.isfinite(test_rate)
         or not np.isfinite(validation_rate)
@@ -516,6 +593,45 @@ def split_indices(
         )
 
     rng = np.random.default_rng(seed)
+
+    if episode_ids is not None:
+        ep_arr = np.asarray(episode_ids)
+        if ep_arr.ndim != 1 or len(ep_arr) != dataset_size:
+            raise ValueError(
+                f"episode_ids must be a 1D array matching dataset_size ({dataset_size}), "
+                f"got shape {ep_arr.shape}"
+            )
+        if dataset_size == 0:
+            empty = np.empty(0, dtype=np.intp)
+            return empty, empty.copy(), empty.copy()
+
+        unique_episodes = np.unique(ep_arr)
+        shuffled_episodes = rng.permutation(unique_episodes)
+        num_episodes = len(shuffled_episodes)
+
+        n_test = int(num_episodes * test_rate)
+        n_val = int(num_episodes * validation_rate)
+        if test_rate > 0 and n_test == 0 and num_episodes >= 2:
+            n_test = 1
+        if validation_rate > 0 and n_val == 0 and (num_episodes - n_test) >= 2:
+            n_val = 1
+        n_train = num_episodes - n_test - n_val
+        if n_train == 0 and (test_rate + validation_rate < 1 or num_episodes == 1):
+            if n_val > 0:
+                n_val -= 1
+            elif n_test > 0:
+                n_test -= 1
+            n_train = num_episodes - n_test - n_val
+
+        train_eps = shuffled_episodes[:n_train]
+        val_eps = shuffled_episodes[n_train : n_train + n_val]
+        test_eps = shuffled_episodes[n_train + n_val :]
+
+        train_idx = rng.permutation(np.flatnonzero(np.isin(ep_arr, train_eps)))
+        validation_idx = np.flatnonzero(np.isin(ep_arr, val_eps))
+        test_idx = np.flatnonzero(np.isin(ep_arr, test_eps))
+        return train_idx, validation_idx, test_idx
+
     permutation = rng.permutation(dataset_size)
 
     test_size = int(dataset_size * test_rate)
@@ -534,6 +650,7 @@ def split_data(
     test_rate: float = 0.2,
     validation_rate: float = 0.1,
     seed: int | None = DEFAULT_SPLIT_SEED,
+    episode_ids: np.ndarray | Sequence[int] | None = None,
 ):
     _keras, Dataset = _require_ml()
     data_arr = np.asarray(data)
@@ -548,6 +665,7 @@ def split_data(
         test_rate=test_rate,
         validation_rate=validation_rate,
         seed=seed,
+        episode_ids=episode_ids,
     )
 
     train_dataset = Dataset.from_tensor_slices((data_arr[train_idx], labels_arr[train_idx]))
@@ -575,12 +693,24 @@ def _build_parser() -> argparse.ArgumentParser:
     gen_parser.add_argument("--agent", choices=("algorithm", "random"), default="algorithm")
     gen_parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH)
     gen_parser.add_argument("--labels-path", type=Path, default=DEFAULT_LABELS_PATH)
+    gen_parser.add_argument(
+        "--episodes-path",
+        type=Path,
+        default=None,
+        help="Override path for discard_episodes.npy (default: sibling of --data-path).",
+    )
     gen_parser.add_argument("--times", type=int, default=1)
     gen_parser.add_argument("--seed", type=int, default=None)
 
     train_parser = subparsers.add_parser("train", help="Train the discard model (requires [ml] extra).")
     train_parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH)
     train_parser.add_argument("--labels-path", type=Path, default=DEFAULT_LABELS_PATH)
+    train_parser.add_argument(
+        "--episodes-path",
+        type=Path,
+        default=None,
+        help="Override path for discard_episodes.npy (default: sibling of --data-path).",
+    )
     train_parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     train_parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     train_parser.add_argument("--lr", type=float, default=0.001)
@@ -619,6 +749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy,
             data_path=args.data_path,
             labels_path=args.labels_path,
+            episodes_path=args.episodes_path,
             times=args.times,
             seed=args.seed,
         )
@@ -627,6 +758,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         train(
             data_path=args.data_path,
             labels_path=args.labels_path,
+            episodes_path=args.episodes_path,
             lr=args.lr,
             epochs=args.epochs,
             batch_size=args.batch_size,

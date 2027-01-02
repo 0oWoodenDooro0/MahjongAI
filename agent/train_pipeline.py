@@ -31,7 +31,7 @@ from agent import (
     run_agent_in_times,
     train,
 )
-from agent.agent import DEFAULT_DATA_DIR, DEFAULT_SPLIT_SEED, get_last_checkpoint_path
+from agent.agent import DEFAULT_DATA_DIR, DEFAULT_SPLIT_SEED, get_last_checkpoint_path, load_episode_ids
 from env import mahjong_v0
 
 DEFAULT_EPISODES = 2000
@@ -76,7 +76,11 @@ def _build_teacher(agent_name: str) -> Agent:
     raise ValueError(f"Unsupported teacher agent: {agent_name!r}")
 
 
-def _validate_dataset_files(data_path: Path, labels_path: Path) -> None:
+def _validate_dataset_files(
+    data_path: Path,
+    labels_path: Path,
+    episodes_path: Path | None = None,
+) -> None:
     missing = [str(p) for p in (data_path, labels_path) if not p.exists()]
     if missing:
         raise FileNotFoundError(f"Required dataset file(s) not found: {', '.join(missing)}")
@@ -96,6 +100,12 @@ def _validate_dataset_files(data_path: Path, labels_path: Path) -> None:
         )
     if len(data) == 0:
         raise ValueError(f"Dataset at {data_path} is empty (0 discard samples).")
+    load_episode_ids(
+        data_path=data_path,
+        episodes_path=episodes_path,
+        expected_length=len(data),
+        warning_prefix="[train]",
+    )
 
 
 def add_shared_training_args(
@@ -184,6 +194,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--data-path", type=Path, default=None, help="Override path for discard_data.npy.")
     parser.add_argument("--labels-path", type=Path, default=None, help="Override path for discard_labels.npy.")
+    parser.add_argument(
+        "--episodes-path",
+        type=Path,
+        default=None,
+        help="Override path for discard_episodes.npy (default: sibling of --data-path).",
+    )
     parser.add_argument("--model-path", type=Path, default=None, help="Override path for discard_model.keras.")
     parser.add_argument("--log-dir", type=Path, default=None, help="Override directory for TensorBoard logs.")
 
@@ -246,6 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_dir: Path = args.output_dir
     data_path: Path = args.data_path or (output_dir / "discard_data.npy")
     labels_path: Path = args.labels_path or (output_dir / "discard_labels.npy")
+    episodes_path: Path | None = args.episodes_path
     model_path: Path = args.model_path or (output_dir / "discard_model.keras")
     log_dir: Path = args.log_dir or (output_dir / "logs")
 
@@ -267,10 +284,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             teacher,
             data_path=data_path,
             labels_path=labels_path,
+            episodes_path=episodes_path,
             times=args.episodes,
             seed=args.seed,
         )
-    _validate_dataset_files(data_path, labels_path)
+    _validate_dataset_files(data_path, labels_path, episodes_path=episodes_path)
 
     # Stage 2: Dataset label summary
     print("[train] Stage 2/4: Dataset label distribution summary")
@@ -291,6 +309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     train(
         data_path=data_path,
         labels_path=labels_path,
+        episodes_path=episodes_path,
         lr=args.lr,
         epochs=args.epochs,
         batch_size=args.batch_size,

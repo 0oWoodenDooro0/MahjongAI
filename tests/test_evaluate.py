@@ -175,6 +175,36 @@ class OfflineEvaluationTest(unittest.TestCase):
         np.testing.assert_array_equal(test_x, expected_test_ds.data)
         np.testing.assert_array_equal(test_y, expected_test_ds.labels)
 
+    def test_select_test_split_with_episode_ids_matches_agent_split_data(self):
+        from agent import agent as agent_module
+        from agent.evaluate import select_test_split
+        from tests._agent_fakes import FakeDataset
+
+        # 10 episodes of varying lengths (2..4 samples each).
+        episode_ids = np.array(
+            [ep for ep in range(10) for _ in range(2 + (ep % 3))],
+            dtype=np.int32,
+        )
+        n = len(episode_ids)
+        x = np.arange(n, dtype=np.int32).reshape(n, 1, 1)
+        y = episode_ids.reshape(n, 1)
+
+        test_x, test_y = select_test_split(
+            x, y, test_rate=0.2, validation_rate=0.1, seed=17, episode_ids=episode_ids
+        )
+        with mock.patch.object(agent_module, "_require_ml", return_value=(None, FakeDataset)):
+            train_ds, val_ds, expected_test_ds = agent_module.split_data(
+                x, y, test_rate=0.2, validation_rate=0.1, seed=17, episode_ids=episode_ids
+            )
+        np.testing.assert_array_equal(test_x, expected_test_ds.data)
+        np.testing.assert_array_equal(test_y, expected_test_ds.labels)
+        test_eps = set(test_y[:, 0].tolist())
+        train_eps = set(train_ds.labels[:, 0].tolist())
+        val_eps = set(val_ds.labels[:, 0].tolist())
+        self.assertEqual(len(test_eps), 2)
+        self.assertEqual(test_eps & train_eps, set())
+        self.assertEqual(test_eps & val_eps, set())
+
 
 class EvaluateCliAndReportTest(unittest.TestCase):
     def test_main_writes_markdown_and_json_reports_and_fails_fast_if_model_missing(self):
@@ -247,6 +277,88 @@ class EvaluateCliAndReportTest(unittest.TestCase):
             self.assertEqual(payload["offline"]["samples"], 2)
             self.assertAlmostEqual(payload["offline"]["masked_top1"], 1.0)
             self.assertEqual(len(payload["matchups"]), 3)
+
+    def test_main_uses_episodes_file_for_offline_split_and_warns_when_legacy_missing(self):
+        from agent import evaluate
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            model_path = root / "discard_model.keras"
+            model_path.write_text("fake-model", encoding="utf-8")
+
+            # 5 episodes with varying lengths: 2, 3, 4, 2, 5 (= 16 samples total).
+            # With test_rate=0.2, grouped split holds out 1 whole episode (not int(16*0.2)=3).
+            ep_lengths = [2, 3, 4, 2, 5]
+            episode_ids = np.array(
+                [ep for ep, length in enumerate(ep_lengths) for _ in range(length)],
+                dtype=np.int32,
+            )
+            n = len(episode_ids)
+            obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            obs[:, 0, 0] = 1
+            labels = np.zeros((n, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+            labels[:, 0] = 1
+            np.save(root / "discard_data.npy", obs)
+            np.save(root / "discard_labels.npy", labels)
+
+            # Legacy case (no discard_episodes.npy): warns on stderr, uses sample-level (3 samples).
+            fake_matchup = evaluate.MatchupSummary(
+                label="m", candidate="c", opponent="o", episodes=4, seed=5000, rotate_seats=True,
+                wins=0, self_draw_wins=0, discard_wins=0, deal_ins=0, draws=4,
+                win_rate=0.0, win_rate_ci_low=0.0, win_rate_ci_high=0.0,
+                deal_in_rate=0.0, draw_rate=1.0, mean_reward=0.0, avg_win_moves=0.0, avg_inference_ms=0.0,
+            )
+            fake_model_legacy = mock.Mock()
+            fake_model_legacy.predict.side_effect = lambda x, **_kw: np.tile(
+                np.eye(1, mahjong_v0.NUM_TILE_ACTIONS, 0, dtype=np.float32), (len(x), 1)
+            )
+            stub_agent = AlgorithmAgent()
+            stub_agent.discard_model = fake_model_legacy
+            stderr_legacy = io.StringIO()
+            with (
+                mock.patch("agent.evaluate.ModelAgent", return_value=stub_agent),
+                mock.patch("agent.evaluate.evaluate_matchup", return_value=fake_matchup),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_legacy),
+            ):
+                rc = evaluate.main(["--output-dir", str(root), "--episodes", "4", "--split-seed", "42"])
+            self.assertEqual(rc, 0)
+            self.assertIn("warning", stderr_legacy.getvalue().lower())
+            legacy_payload = json.loads((root / "eval" / "eval_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(legacy_payload["offline"]["samples"], int(n * 0.2))
+
+            # Grouped case: explicit --episodes-path matches split_indices exactly with no warning.
+            custom_ep = root / "meta" / "episodes.npy"
+            custom_ep.parent.mkdir(parents=True, exist_ok=True)
+            np.save(custom_ep, episode_ids)
+            from agent.agent import split_indices
+
+            _tr, _va, expected_test_idx = split_indices(
+                n, test_rate=0.2, validation_rate=0.1, seed=42, episode_ids=episode_ids
+            )
+            stderr_grouped = io.StringIO()
+            with (
+                mock.patch("agent.evaluate.ModelAgent", return_value=stub_agent),
+                mock.patch("agent.evaluate.evaluate_matchup", return_value=fake_matchup),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_grouped),
+            ):
+                rc = evaluate.main([
+                    "--output-dir", str(root), "--episodes", "4", "--split-seed", "42",
+                    "--episodes-path", str(custom_ep),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stderr_grouped.getvalue(), "")
+            grouped_payload = json.loads((root / "eval" / "eval_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(grouped_payload["offline"]["samples"], len(expected_test_idx))
+
+            # Missing explicit --episodes-path fails fast.
+            with mock.patch("agent.evaluate.ModelAgent", return_value=stub_agent):
+                with self.assertRaises(FileNotFoundError):
+                    evaluate.main([
+                        "--output-dir", str(root), "--episodes", "4",
+                        "--episodes-path", str(root / "missing.npy"),
+                    ])
 
     def test_script_and_entry_point_help_work_without_ml(self):
         script_file = REPO_ROOT / "scripts" / "evaluate.py"

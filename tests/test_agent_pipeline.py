@@ -222,6 +222,12 @@ class ModuleImportAndCliTest(unittest.TestCase):
             self.assertEqual(data.shape[1:], mahjong_v0.OBSERVATION_SHAPE)
             self.assertEqual(labels.shape, (len(data), mahjong_v0.NUM_TILE_ACTIONS))
             self.assertGreater(len(data), 0)
+            episodes_path = data_path.with_name("discard_episodes.npy")
+            self.assertTrue(episodes_path.exists())
+            episodes = np.load(episodes_path)
+            self.assertEqual(episodes.shape, (len(data),))
+            self.assertEqual(episodes.dtype, np.int32)
+            self.assertTrue(np.all(episodes >= 0))
 
     def test_unused_rl_constants_removed(self):
         for name in (
@@ -262,8 +268,11 @@ class MakeTrainDataTest(unittest.TestCase):
 
             data = np.load(data_path)
             labels = np.load(labels_path)
+            episodes = np.load(data_path.with_name("discard_episodes.npy"))
             self.assertEqual(data.shape, (0, *mahjong_v0.OBSERVATION_SHAPE))
             self.assertEqual(labels.shape, (0, mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(episodes.shape, (0,))
+            self.assertEqual(episodes.dtype, np.int32)
 
     def test_accumulates_mixed_empty_and_non_empty_episodes(self):
         obs_a = np.full(mahjong_v0.OBSERVATION_SHAPE, 1, dtype=np.int8)
@@ -291,12 +300,40 @@ class MakeTrainDataTest(unittest.TestCase):
 
             data = np.load(data_path)
             labels = np.load(labels_path)
+            episodes = np.load(data_path.with_name("discard_episodes.npy"))
             self.assertEqual(data.shape, (2, *mahjong_v0.OBSERVATION_SHAPE))
             self.assertEqual(labels.shape, (2, mahjong_v0.NUM_TILE_ACTIONS))
             np.testing.assert_array_equal(data[0], obs_a)
             np.testing.assert_array_equal(data[1], obs_b)
             np.testing.assert_array_equal(labels[0], lbl_a)
             np.testing.assert_array_equal(labels[1], lbl_b)
+            np.testing.assert_array_equal(episodes, np.array([1, 1], dtype=np.int32))
+            self.assertEqual(episodes.dtype, np.int32)
+
+    def test_assigns_distinct_episode_ids_and_supports_custom_episodes_path(self):
+        obs = np.zeros(mahjong_v0.OBSERVATION_SHAPE, dtype=np.int8)
+        lbl = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[0]
+        episodes_data = [
+            {"win": False, "move_count": 2, "discard_input": [obs, obs], "discard_output": [lbl, lbl]},
+            {"win": True, "move_count": 1, "discard_input": [obs], "discard_output": [lbl]},
+            {"win": False, "move_count": 3, "discard_input": [obs, obs, obs], "discard_output": [lbl, lbl, lbl]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = Path(tmp_dir) / "d" / "data.npy"
+            labels_path = Path(tmp_dir) / "l" / "labels.npy"
+            episodes_path = Path(tmp_dir) / "e" / "nested" / "ep.npy"
+            with mock.patch.object(agent_module, "run_in_agent", side_effect=episodes_data):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    make_train_data(
+                        RandomAgent(),
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        episodes_path=episodes_path,
+                        times=3,
+                    )
+            loaded_eps = np.load(episodes_path)
+            self.assertEqual(loaded_eps.dtype, np.int32)
+            np.testing.assert_array_equal(loaded_eps, np.array([0, 0, 1, 2, 2, 2], dtype=np.int32))
 
     def test_seed_progresses_per_episode_and_none_seed_passes_none(self):
         def _episode(win: bool, move_count: int) -> dict:
@@ -340,8 +377,11 @@ class MakeTrainDataTest(unittest.TestCase):
 
             data = np.load(data_path)
             labels = np.load(labels_path)
+            episodes = np.load(data_path.with_name("discard_episodes.npy"))
             self.assertEqual(data.shape, (0, *mahjong_v0.OBSERVATION_SHAPE))
             self.assertEqual(labels.shape, (0, mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(episodes.shape, (0,))
+            self.assertEqual(episodes.dtype, np.int32)
 
     def test_raises_on_length_mismatch_before_saving_anything(self):
         bad_state = {
@@ -358,6 +398,7 @@ class MakeTrainDataTest(unittest.TestCase):
                     make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=1)
             self.assertFalse(data_path.exists())
             self.assertFalse(labels_path.exists())
+            self.assertFalse(data_path.with_name("discard_episodes.npy").exists())
 
     def test_summary_lines_match_run_agent_in_times(self):
         base_states = [
@@ -448,6 +489,105 @@ class SplitDataTest(unittest.TestCase):
                 split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=-0.1, validation_rate=0.1)
             with self.assertRaises(ValueError):
                 split_data(np.zeros((10, 2)), np.zeros((10, 2)), test_rate=float("nan"), validation_rate=0.1)
+
+    def test_episode_grouped_split_has_zero_overlap_and_is_deterministic(self):
+        # 10 episodes with non-contiguous unsorted IDs and varying lengths.
+        ep_ids_pattern = [42, 7, 100, 3, 55, 19, 88, 12, 64, 21]
+        episode_ids = np.array(
+            [ep for idx, ep in enumerate(ep_ids_pattern) for _ in range(3 + (idx % 4))],
+            dtype=np.int32,
+        )
+        n = len(episode_ids)
+        data = np.arange(n, dtype=np.int32).reshape(n, 1, 1)
+        labels = episode_ids.reshape(n, 1)
+
+        with mock.patch.object(agent_module, "_require_ml", return_value=(None, FakeDataset)):
+            train_a, val_a, test_a = split_data(
+                data, labels, test_rate=0.2, validation_rate=0.1, seed=11, episode_ids=episode_ids
+            )
+            train_b, val_b, test_b = split_data(
+                data, labels, test_rate=0.2, validation_rate=0.1, seed=11, episode_ids=episode_ids
+            )
+            train_c, val_c, test_c = split_data(
+                data, labels, test_rate=0.2, validation_rate=0.1, seed=99, episode_ids=episode_ids
+            )
+
+        # Deterministic with identical seed.
+        np.testing.assert_array_equal(train_a.data, train_b.data)
+        np.testing.assert_array_equal(val_a.data, val_b.data)
+        np.testing.assert_array_equal(test_a.data, test_b.data)
+
+        # Different seed changes the partition.
+        self.assertFalse(np.array_equal(train_a.data, train_c.data))
+
+        train_eps = set(train_a.labels[:, 0].tolist())
+        val_eps = set(val_a.labels[:, 0].tolist())
+        test_eps = set(test_a.labels[:, 0].tolist())
+
+        # Exact episode counts: 10 * 0.2 = 2 test, 10 * 0.1 = 1 val, 7 train.
+        self.assertEqual(len(test_eps), 2)
+        self.assertEqual(len(val_eps), 1)
+        self.assertEqual(len(train_eps), 7)
+
+        # Zero episode overlap across all three splits.
+        self.assertEqual(train_eps & val_eps, set())
+        self.assertEqual(train_eps & test_eps, set())
+        self.assertEqual(val_eps & test_eps, set())
+        self.assertEqual(train_eps | val_eps | test_eps, set(ep_ids_pattern))
+
+        # Every sample index appears exactly once and keeps (data, label) pairing.
+        all_ids = np.concatenate([train_a.data[:, 0, 0], val_a.data[:, 0, 0], test_a.data[:, 0, 0]])
+        self.assertEqual(sorted(all_ids.tolist()), list(range(n)))
+        for ds in (train_a, val_a, test_a):
+            np.testing.assert_array_equal(ds.labels[:, 0], episode_ids[ds.data[:, 0, 0]])
+
+    def test_episode_grouped_split_handles_small_episode_counts_and_zero_rates(self):
+        # 1 episode: all samples stay in train.
+        ep1 = np.array([0, 0, 0, 0], dtype=np.int32)
+        tr, va, te = agent_module.split_indices(len(ep1), test_rate=0.2, validation_rate=0.1, seed=0, episode_ids=ep1)
+        self.assertEqual(sorted(tr.tolist()), [0, 1, 2, 3])
+        self.assertEqual(len(va), 0)
+        self.assertEqual(len(te), 0)
+
+        # 2 episodes with positive test & val rates: 1 train, 1 test, 0 val.
+        ep2 = np.array([0, 0, 1, 1, 1], dtype=np.int32)
+        tr, va, te = agent_module.split_indices(len(ep2), test_rate=0.2, validation_rate=0.1, seed=0, episode_ids=ep2)
+        self.assertGreater(len(tr), 0)
+        self.assertGreater(len(te), 0)
+        self.assertEqual(len(va), 0)
+        self.assertEqual(set(ep2[tr].tolist()) & set(ep2[te].tolist()), set())
+
+        # 2 episodes with test_rate=0, validation_rate=0.1: 1 train, 1 val, 0 test.
+        tr, va, te = agent_module.split_indices(len(ep2), test_rate=0.0, validation_rate=0.1, seed=0, episode_ids=ep2)
+        self.assertGreater(len(tr), 0)
+        self.assertGreater(len(va), 0)
+        self.assertEqual(len(te), 0)
+        self.assertEqual(set(ep2[tr].tolist()) & set(ep2[va].tolist()), set())
+
+        # 3 episodes with test_rate=0.2, validation_rate=0.1: 1 episode in each split.
+        ep3 = np.array([0, 0, 1, 1, 2, 2], dtype=np.int32)
+        tr, va, te = agent_module.split_indices(len(ep3), test_rate=0.2, validation_rate=0.1, seed=0, episode_ids=ep3)
+        self.assertEqual(len(set(ep3[tr].tolist())), 1)
+        self.assertEqual(len(set(ep3[va].tolist())), 1)
+        self.assertEqual(len(set(ep3[te].tolist())), 1)
+
+        # Zero rates keep all episodes in train.
+        ep10 = np.repeat(np.arange(10, dtype=np.int32), 2)
+        tr, va, te = agent_module.split_indices(len(ep10), test_rate=0.0, validation_rate=0.0, seed=0, episode_ids=ep10)
+        self.assertEqual(len(tr), len(ep10))
+        self.assertEqual(len(va), 0)
+        self.assertEqual(len(te), 0)
+
+        # Empty dataset with empty episode_ids.
+        tr, va, te = agent_module.split_indices(0, test_rate=0.2, validation_rate=0.1, seed=0, episode_ids=np.empty(0, dtype=np.int32))
+        self.assertEqual((len(tr), len(va), len(te)), (0, 0, 0))
+
+    def test_episode_grouped_split_validates_episode_ids_shape_and_length(self):
+        with self.assertRaises(ValueError):
+            agent_module.split_indices(5, episode_ids=np.array([0, 0, 1], dtype=np.int32))
+        with self.assertRaises(ValueError):
+            agent_module.split_indices(4, episode_ids=np.array([[0, 0], [1, 1]], dtype=np.int32))
+
 
 
 class TrainPipelineTest(unittest.TestCase):
@@ -554,6 +694,124 @@ class TrainPipelineTest(unittest.TestCase):
         self.assertEqual(kwargs["batch_size"], 64)
         self.assertAlmostEqual(kwargs["test_rate"], 0.15)
         self.assertAlmostEqual(kwargs["validation_rate"], 0.15)
+        self.assertIsNone(kwargs["episodes_path"])
+
+    def test_train_groups_splits_by_episode_when_episodes_file_present(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            episodes_path = root / "discard_episodes.npy"
+            model_path = root / "discard.keras"
+
+            # 10 episodes, 3 samples each; encode episode ID in observation[0, 0].
+            episode_ids = np.repeat(np.arange(10, dtype=np.int32), 3)
+            data = np.zeros((30, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            data[:, 0, 0] = episode_ids
+            labels = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:30]
+            np.save(data_path, data)
+            np.save(labels_path, labels)
+            np.save(episodes_path, episode_ids)
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                train(
+                    data_path=data_path,
+                    labels_path=labels_path,
+                    model_path=model_path,
+                    log_dir=root / "logs",
+                    seed=7,
+                    test_rate=0.2,
+                    validation_rate=0.1,
+                    fresh=True,
+                )
+
+            self.assertEqual(stderr_buf.getvalue(), "")
+            model = tracker["created_models"][0]
+            fit_call = model.fit_calls[0]
+            train_eps = set(fit_call["train_ds"].data[:, 0, 0].astype(int).tolist())
+            val_eps = set(fit_call["validation_data"].data[:, 0, 0].astype(int).tolist())
+            test_eps = set(model.evaluated_datasets[0].data[:, 0, 0].astype(int).tolist())
+            self.assertEqual(len(train_eps), 7)
+            self.assertEqual(len(val_eps), 1)
+            self.assertEqual(len(test_eps), 2)
+            self.assertEqual(train_eps & val_eps, set())
+            self.assertEqual(train_eps & test_eps, set())
+            self.assertEqual(val_eps & test_eps, set())
+
+    def test_train_warns_and_falls_back_on_legacy_dataset_without_episodes_file(self):
+        fake_keras, _tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                train(
+                    data_path=data_path,
+                    labels_path=labels_path,
+                    model_path=root / "discard.keras",
+                    log_dir=root / "logs",
+                    fresh=True,
+                )
+
+            warning = stderr_buf.getvalue().lower()
+            self.assertIn("warning", warning)
+            self.assertIn("episode", warning)
+
+    def test_train_rejects_missing_explicit_episodes_path_and_mismatched_length(self):
+        fake_keras, _tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            np.save(data_path, np.zeros((10, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:10])
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with self.assertRaises(FileNotFoundError):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        episodes_path=root / "missing_episodes.npy",
+                        model_path=root / "discard.keras",
+                        log_dir=root / "logs",
+                        fresh=True,
+                    )
+
+                bad_eps = root / "discard_episodes.npy"
+                np.save(bad_eps, np.arange(5, dtype=np.int32))
+                with self.assertRaises(ValueError):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        model_path=root / "discard.keras",
+                        log_dir=root / "logs",
+                        fresh=True,
+                    )
+
+    def test_cli_generate_and_train_forward_episodes_path(self):
+        with mock.patch.object(agent_module, "make_train_data") as mock_gen:
+            rc = agent_module.main(["generate", "--episodes-path", "custom/ep.npy"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_gen.call_args.kwargs["episodes_path"], Path("custom/ep.npy"))
+
+        with mock.patch.object(agent_module, "train") as mock_train:
+            rc = agent_module.main(["train", "--episodes-path", "custom/ep.npy"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_train.call_args.kwargs["episodes_path"], Path("custom/ep.npy"))
 
     def test_rejects_invalid_batch_size_or_empty_dataset(self):
         fake_keras, _ = _make_fake_keras()
@@ -918,6 +1176,34 @@ class NoValidationSplitTest(unittest.TestCase):
                         model_path=model_path,
                         log_dir=root / "logs",
                         validation_rate=0.1,
+                        fresh=True,
+                    )
+
+            self.assertEqual(tracker["checkpoint_configs"], [])
+            self._assert_no_validation_fit(tracker["created_models"][-1], model_path)
+
+    def test_two_episodes_with_empty_grouped_val_split_skips_val_callbacks(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "data.npy"
+            labels_path = root / "labels.npy"
+            episodes_path = root / "discard_episodes.npy"
+            model_path = root / "discard_model.keras"
+            # 20 samples across only 2 episodes: int(20 * 0.1) == 2, but grouped val split has 0 episodes.
+            np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+            np.save(episodes_path, np.repeat(np.array([0, 1], dtype=np.int32), 10))
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    train(
+                        data_path=data_path,
+                        labels_path=labels_path,
+                        model_path=model_path,
+                        log_dir=root / "logs",
+                        validation_rate=0.1,
+                        test_rate=0.2,
                         fresh=True,
                     )
 

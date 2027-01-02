@@ -30,6 +30,7 @@ from agent.agent import (
     DEFAULT_DATA_DIR,
     DEFAULT_SPLIT_SEED,
     get_training_state_path,
+    load_episode_ids,
     load_training_state,
     split_indices,
 )
@@ -254,6 +255,7 @@ def select_test_split(
     test_rate: float = DEFAULT_TEST_RATE,
     validation_rate: float = DEFAULT_VALIDATION_RATE,
     seed: int = DEFAULT_SPLIT_SEED,
+    episode_ids: np.ndarray | Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Slice the exact deterministic test partition used by ``agent.agent.split_data``."""
     data_arr = np.asarray(data)
@@ -270,6 +272,7 @@ def select_test_split(
         test_rate=test_rate,
         validation_rate=validation_rate,
         seed=seed,
+        episode_ids=episode_ids,
     )
     return data_arr[test_idx], labels_arr[test_idx]
 
@@ -427,6 +430,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-path", type=Path, default=None, help="Override path to discard_data.npy.")
     parser.add_argument("--labels-path", type=Path, default=None, help="Override path to discard_labels.npy.")
     parser.add_argument(
+        "--episodes-path",
+        type=Path,
+        default=None,
+        help="Override path to discard_episodes.npy (default: sibling of --data-path).",
+    )
+    parser.add_argument(
         "--report-dir",
         type=Path,
         default=None,
@@ -548,12 +557,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             and raw_y.shape == (len(raw_x), mahjong_v0.NUM_TILE_ACTIONS)
             and len(raw_x) > 0
         ):
+            episode_ids = load_episode_ids(
+                data_path=data_path,
+                episodes_path=args.episodes_path,
+                expected_length=len(raw_x),
+                warning_prefix="[eval]",
+            )
             test_x, test_y = select_test_split(
                 raw_x,
                 raw_y,
                 test_rate=args.test_rate,
                 validation_rate=args.validation_rate,
                 seed=args.split_seed,
+                episode_ids=episode_ids,
             )
             if len(test_x) > 0:
                 offline = evaluate_offline_predictions(
