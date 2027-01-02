@@ -29,7 +29,9 @@ from agent import Agent, AlgorithmAgent, ModelAgent, RandomAgent
 from agent.agent import (
     DEFAULT_DATA_DIR,
     DEFAULT_SPLIT_SEED,
+    SUPPORTED_MODEL_OUTPUT_DIMS,
     get_training_state_path,
+    load_action_masks,
     load_episode_ids,
     load_training_state,
     split_indices,
@@ -86,6 +88,12 @@ class OfflineMetrics:
     masked_top1: float
     masked_top3: float
     legal_tile_mass: float
+    discard_samples: int = 0
+    discard_masked_top1: float | None = None
+    discard_masked_top3: float | None = None
+    call_samples: int = 0
+    call_masked_top1: float | None = None
+    call_masked_top3: float | None = None
 
 
 def wilson_interval(successes: int, total: int, z: float = _WILSON_Z_95) -> tuple[float, float]:
@@ -256,7 +264,8 @@ def select_test_split(
     validation_rate: float = DEFAULT_VALIDATION_RATE,
     seed: int = DEFAULT_SPLIT_SEED,
     episode_ids: np.ndarray | Sequence[int] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+    action_masks: np.ndarray | None = None,
+):
     """Slice the exact deterministic test partition used by ``agent.agent.split_data``."""
     data_arr = np.asarray(data)
     labels_arr = np.asarray(labels)
@@ -264,6 +273,13 @@ def select_test_split(
         raise ValueError(
             f"data and labels must have the same length, got {len(data_arr)} and {len(labels_arr)}"
         )
+    if action_masks is not None:
+        masks_arr = np.asarray(action_masks)
+        if len(masks_arr) != len(labels_arr):
+            raise ValueError(
+                f"action_masks and labels must have the same length, got "
+                f"{len(masks_arr)} and {len(labels_arr)}"
+            )
     if not math.isfinite(test_rate) or test_rate <= 0:
         raise ValueError(f"test_rate must be finite and > 0, got {test_rate}")
 
@@ -274,7 +290,26 @@ def select_test_split(
         seed=seed,
         episode_ids=episode_ids,
     )
+    if action_masks is not None:
+        return data_arr[test_idx], labels_arr[test_idx], masks_arr[test_idx]
     return data_arr[test_idx], labels_arr[test_idx]
+
+
+def _scores_to_probabilities(preds: np.ndarray) -> np.ndarray:
+    """Convert raw logits to probabilities via row-wise softmax; pass through valid prob rows."""
+    finite_preds = np.where(np.isfinite(preds), preds, 0.0)
+    row_sums = np.sum(finite_preds, axis=1)
+    if np.all(finite_preds >= 0.0) and np.all(
+        (row_sums == 0.0) | np.isclose(row_sums, 1.0, atol=1e-3)
+    ):
+        return np.clip(finite_preds, 0.0, None)
+    shifted = np.where(np.isfinite(preds), preds, -np.inf)
+    row_max = np.max(shifted, axis=1, keepdims=True)
+    row_max = np.where(np.isfinite(row_max), row_max, 0.0)
+    exp_scores = np.exp(shifted - row_max)
+    exp_scores = np.where(np.isfinite(preds), exp_scores, 0.0)
+    denom = np.sum(exp_scores, axis=1, keepdims=True)
+    return np.divide(exp_scores, denom, out=np.zeros_like(exp_scores), where=denom > 0)
 
 
 def evaluate_offline_predictions(
@@ -283,8 +318,9 @@ def evaluate_offline_predictions(
     test_y: np.ndarray,
     *,
     batch_size: int = DEFAULT_OFFLINE_BATCH_SIZE,
+    action_masks: np.ndarray | None = None,
 ) -> OfflineMetrics:
-    """Compute Raw/Masked Top-1 & Top-3 accuracy and legal-tile probability mass."""
+    """Compute Raw/Masked Top-1 & Top-3 accuracy, legal mass, and discard/call breakdown."""
     if len(test_x) == 0 or len(test_y) == 0:
         raise ValueError("Test split is empty; cannot compute offline accuracy.")
     if len(test_x) != len(test_y):
@@ -294,18 +330,35 @@ def evaluate_offline_predictions(
             f"Expected test_x shape (N, {mahjong_v0.OBSERVATION_SHAPE[0]}, "
             f"{mahjong_v0.OBSERVATION_SHAPE[1]}), got {test_x.shape}"
         )
-    if test_y.ndim != 2 or test_y.shape != (len(test_x), mahjong_v0.NUM_TILE_ACTIONS):
+    if test_y.ndim != 2 or test_y.shape[0] != len(test_x) or test_y.shape[1] not in SUPPORTED_MODEL_OUTPUT_DIMS:
         raise ValueError(
-            f"Expected test_y shape ({len(test_x)}, {mahjong_v0.NUM_TILE_ACTIONS}), got {test_y.shape}"
+            f"Expected test_y shape ({len(test_x)}, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS}, "
+            f"got {test_y.shape}"
+        )
+    action_dim = int(test_y.shape[1])
+
+    if action_masks is not None:
+        masks_arr = np.asarray(action_masks)
+        if masks_arr.shape != (len(test_x), action_dim):
+            raise ValueError(
+                f"Expected action_masks shape ({len(test_x)}, {action_dim}), got {masks_arr.shape}"
+            )
+        legal_mask = masks_arr > 0
+    elif action_dim == mahjong_v0.NUM_TILE_ACTIONS:
+        # First plane of the own concealed hand slice is the presence indicator (ADR-0002).
+        legal_mask = np.asarray(test_x[:, mahjong_v0.OBS_OWN_HAND_SLICE.start, :]) > 0
+    else:
+        raise ValueError(
+            f"action_masks is required for offline evaluation of {action_dim}-action datasets."
         )
 
     preds = np.asarray(
         model.predict(np.asarray(test_x, dtype=np.float32), batch_size=batch_size, verbose=0),
         dtype=np.float64,
     )
-    if preds.shape != (len(test_x), mahjong_v0.NUM_TILE_ACTIONS):
+    if preds.shape != (len(test_x), action_dim):
         raise ValueError(
-            f"Expected prediction shape ({len(test_x)}, {mahjong_v0.NUM_TILE_ACTIONS}), got {preds.shape}"
+            f"Expected prediction shape ({len(test_x)}, {action_dim}), got {preds.shape}"
         )
 
     true_actions = np.argmax(test_y, axis=1)
@@ -313,22 +366,27 @@ def evaluate_offline_predictions(
     raw_top1 = float(np.mean(raw_order[:, 0] == true_actions))
     raw_top3 = float(np.mean(np.any(raw_order[:, :3] == true_actions[:, None], axis=1)))
 
-    # First plane of the own concealed hand slice is the presence indicator (ADR-0002).
-    legal_mask = np.asarray(test_x[:, mahjong_v0.OBS_OWN_HAND_SLICE.start, :]) > 0
     masked_scores = np.where(legal_mask & np.isfinite(preds), preds, -np.inf)
     masked_order = np.argsort(-masked_scores, axis=1)
-    masked_top1 = float(np.mean(masked_order[:, 0] == true_actions))
-    masked_top3 = float(np.mean(np.any(masked_order[:, :3] == true_actions[:, None], axis=1)))
+    hit_top1 = masked_order[:, 0] == true_actions
+    hit_top3 = np.any(masked_order[:, :3] == true_actions[:, None], axis=1)
+    masked_top1 = float(np.mean(hit_top1))
+    masked_top3 = float(np.mean(hit_top3))
 
-    non_neg_preds = np.clip(np.where(np.isfinite(preds), preds, 0.0), 0.0, None)
-    legal_mass = np.sum(np.where(legal_mask, non_neg_preds, 0.0), axis=1)
-    total_mass = np.sum(non_neg_preds, axis=1)
+    probs = _scores_to_probabilities(preds)
+    legal_mass = np.sum(np.where(legal_mask, probs, 0.0), axis=1)
+    total_mass = np.sum(probs, axis=1)
     legal_ratio = np.divide(
         legal_mass,
         total_mass,
         out=np.zeros_like(legal_mass, dtype=np.float64),
         where=total_mass > 0,
     )
+
+    is_discard = true_actions < mahjong_v0.NUM_TILE_ACTIONS
+    is_call = ~is_discard
+    discard_samples = int(np.sum(is_discard))
+    call_samples = int(np.sum(is_call))
 
     return OfflineMetrics(
         samples=int(len(test_x)),
@@ -337,6 +395,12 @@ def evaluate_offline_predictions(
         masked_top1=masked_top1,
         masked_top3=masked_top3,
         legal_tile_mass=float(np.mean(legal_ratio)),
+        discard_samples=discard_samples,
+        discard_masked_top1=float(np.mean(hit_top1[is_discard])) if discard_samples > 0 else None,
+        discard_masked_top3=float(np.mean(hit_top3[is_discard])) if discard_samples > 0 else None,
+        call_samples=call_samples,
+        call_masked_top1=float(np.mean(hit_top1[is_call])) if call_samples > 0 else None,
+        call_masked_top3=float(np.mean(hit_top3[is_call])) if call_samples > 0 else None,
     )
 
 
@@ -369,18 +433,37 @@ def render_markdown_report(
     lines.append("")
 
     if offline is not None:
+        offline_rows = [
+            f"| Test Samples | {offline.samples:,} |",
+            f"| Raw Top-1 Accuracy | {offline.raw_top1:.2%} |",
+            f"| Raw Top-3 Accuracy | {offline.raw_top3:.2%} |",
+            f"| **Masked Top-1 Accuracy (Legal Actions)** | **{offline.masked_top1:.2%}** |",
+            f"| Masked Top-3 Accuracy (Legal Actions) | {offline.masked_top3:.2%} |",
+            f"| Legal-Action Probability Mass | {offline.legal_tile_mass:.2%} |",
+        ]
+        if offline.discard_samples > 0 and offline.discard_masked_top1 is not None:
+            offline_rows.append(
+                f"| Discard Masked Top-1 (n={offline.discard_samples:,}) | {offline.discard_masked_top1:.2%} |"
+            )
+            if offline.discard_masked_top3 is not None:
+                offline_rows.append(
+                    f"| Discard Masked Top-3 (n={offline.discard_samples:,}) | {offline.discard_masked_top3:.2%} |"
+                )
+        if offline.call_samples > 0 and offline.call_masked_top1 is not None:
+            offline_rows.append(
+                f"| Call/Pass Masked Top-1 (n={offline.call_samples:,}) | {offline.call_masked_top1:.2%} |"
+            )
+            if offline.call_masked_top3 is not None:
+                offline_rows.append(
+                    f"| Call/Pass Masked Top-3 (n={offline.call_samples:,}) | {offline.call_masked_top3:.2%} |"
+                )
         lines.extend(
             [
                 "## Offline Test-Split Accuracy (vs. Teacher Labels)",
                 "",
                 "| Metric | Value |",
                 "| --- | ---: |",
-                f"| Test Samples | {offline.samples:,} |",
-                f"| Raw Top-1 Accuracy | {offline.raw_top1:.2%} |",
-                f"| Raw Top-3 Accuracy | {offline.raw_top3:.2%} |",
-                f"| **Masked Top-1 Accuracy (Legal Hand)** | **{offline.masked_top1:.2%}** |",
-                f"| Masked Top-3 Accuracy (Legal Hand) | {offline.masked_top3:.2%} |",
-                f"| Legal-Tile Probability Mass | {offline.legal_tile_mass:.2%} |",
+                *offline_rows,
                 "",
             ]
         )
@@ -434,6 +517,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Override path to discard_episodes.npy (default: sibling of --data-path).",
+    )
+    parser.add_argument(
+        "--masks-path",
+        type=Path,
+        default=None,
+        help="Override path to action_masks.npy (default: sibling of --data-path).",
     )
     parser.add_argument(
         "--report-dir",
@@ -554,29 +643,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw_x.ndim == 3
             and raw_x.shape[1:] == mahjong_v0.OBSERVATION_SHAPE
             and raw_y.ndim == 2
-            and raw_y.shape == (len(raw_x), mahjong_v0.NUM_TILE_ACTIONS)
+            and raw_y.shape[0] == len(raw_x)
+            and raw_y.shape[1] in SUPPORTED_MODEL_OUTPUT_DIMS
             and len(raw_x) > 0
         ):
+            action_dim = int(raw_y.shape[1])
+            action_masks = load_action_masks(
+                data_path=data_path,
+                masks_path=args.masks_path,
+                expected_length=len(raw_x),
+                action_dim=action_dim,
+                warning_prefix="[eval]",
+            )
             episode_ids = load_episode_ids(
                 data_path=data_path,
                 episodes_path=args.episodes_path,
                 expected_length=len(raw_x),
                 warning_prefix="[eval]",
             )
-            test_x, test_y = select_test_split(
-                raw_x,
-                raw_y,
-                test_rate=args.test_rate,
-                validation_rate=args.validation_rate,
-                seed=args.split_seed,
-                episode_ids=episode_ids,
-            )
+            if action_masks is not None:
+                test_x, test_y, test_masks = select_test_split(
+                    raw_x,
+                    raw_y,
+                    test_rate=args.test_rate,
+                    validation_rate=args.validation_rate,
+                    seed=args.split_seed,
+                    episode_ids=episode_ids,
+                    action_masks=action_masks,
+                )
+            else:
+                test_x, test_y = select_test_split(
+                    raw_x,
+                    raw_y,
+                    test_rate=args.test_rate,
+                    validation_rate=args.validation_rate,
+                    seed=args.split_seed,
+                    episode_ids=episode_ids,
+                )
+                test_masks = None
             if len(test_x) > 0:
                 offline = evaluate_offline_predictions(
                     model_agent.discard_model,
                     test_x,
                     test_y,
                     batch_size=args.batch_size,
+                    action_masks=test_masks,
                 )
         else:
             print(

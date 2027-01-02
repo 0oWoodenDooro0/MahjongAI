@@ -523,10 +523,14 @@ class ColabGpuFallbackTest(unittest.TestCase):
                 (out_dir / "discard_episodes.npy").read_bytes(),
                 b"saved:/content/output/discard_episodes.npy",
             )
+            self.assertEqual(
+                (out_dir / "action_masks.npy").read_bytes(),
+                b"saved:/content/output/action_masks.npy",
+            )
 
         download_indices = [i for i, cmd in enumerate(calls) if "download" in cmd]
         stop_indices = [i for i, cmd in enumerate(calls) if "stop" in cmd]
-        self.assertEqual(len(download_indices), 6)
+        self.assertEqual(len(download_indices), 7)
         self.assertEqual(len(stop_indices), 1)
         self.assertLess(max(download_indices), stop_indices[0])
         out_text = stdout_buf.getvalue()
@@ -839,6 +843,7 @@ class ColabGpuFallbackTest(unittest.TestCase):
             out_dir = Path(tmp_dir)
             (out_dir / "discard_data.npy").write_bytes(b"data")
             (out_dir / "discard_labels.npy").write_bytes(b"labels")
+            (out_dir / "action_masks.npy").write_bytes(b"masks")
             (out_dir / "discard_episodes.npy").write_bytes(b"episodes")
 
             with (
@@ -867,19 +872,23 @@ class ColabGpuFallbackTest(unittest.TestCase):
             [
                 "/content/output/discard_data.npy",
                 "/content/output/discard_labels.npy",
+                "/content/output/action_masks.npy",
                 "/content/output/discard_episodes.npy",
             ],
         )
 
-    def test_main_download_data_downloads_episodes_and_tolerates_legacy_404(self):
+    def test_main_download_data_downloads_masks_and_episodes_and_tolerates_legacy_404(self):
         from agent import colab_train
 
-        for has_episodes in (True, False):
-            with self.subTest(has_episodes=has_episodes):
-                def _fake_run(cmd, *, _has_episodes=has_episodes, **kwargs):
+        for has_optional in (True, False):
+            with self.subTest(has_optional=has_optional):
+                def _fake_run(cmd, *, _has_optional=has_optional, **kwargs):
                     if "download" in cmd:
                         remote_path, local_path = cmd[-2], Path(cmd[-1])
-                        if remote_path.endswith("discard_episodes.npy") and not _has_episodes:
+                        if (
+                            remote_path.endswith(("discard_episodes.npy", "action_masks.npy"))
+                            and not _has_optional
+                        ):
                             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
                         local_path.write_bytes(f"dl:{remote_path}".encode())
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -907,10 +916,13 @@ class ColabGpuFallbackTest(unittest.TestCase):
                     self.assertTrue((out_dir / "discard_data.npy").exists())
                     self.assertTrue((out_dir / "discard_labels.npy").exists())
                     ep_path = out_dir / "discard_episodes.npy"
-                    if has_episodes:
+                    masks_path = out_dir / "action_masks.npy"
+                    if has_optional:
                         self.assertEqual(ep_path.read_bytes(), b"dl:/content/output/discard_episodes.npy")
+                        self.assertEqual(masks_path.read_bytes(), b"dl:/content/output/action_masks.npy")
                     else:
                         self.assertFalse(ep_path.exists())
+                        self.assertFalse(masks_path.exists())
 
     def test_download_atomic_fails_when_cli_exits_zero_without_writing_file(self):
         from agent import colab_train

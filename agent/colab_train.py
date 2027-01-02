@@ -26,6 +26,7 @@ import tempfile
 from agent.agent import (
     EPISODES_FILENAME,
     LAST_CHECKPOINT_FILENAME,
+    MASKS_FILENAME,
     TRAINING_STATE_FILENAME,
 )
 from agent.train_pipeline import (
@@ -45,6 +46,7 @@ _RESCUE_ARTIFACT_FILENAMES = (
     "discard_model.keras",
     "discard_data.npy",
     "discard_labels.npy",
+    MASKS_FILENAME,
     EPISODES_FILENAME,
 )
 
@@ -615,7 +617,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Reuse existing discard_data.npy, discard_labels.npy, and optional "
-            f"{EPISODES_FILENAME} (uploaded from --output-dir)."
+            f"{MASKS_FILENAME}/{EPISODES_FILENAME} (uploaded from --output-dir)."
         ),
     )
     parser.add_argument(
@@ -631,7 +633,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--download-data",
         action="store_true",
-        help=f"Also download discard_data.npy, discard_labels.npy, and {EPISODES_FILENAME} (when present).",
+        help=(
+            "Also download discard_data.npy, discard_labels.npy, and optional "
+            f"{MASKS_FILENAME}/{EPISODES_FILENAME} (when present)."
+        ),
     )
     parser.add_argument(
         "--keep-session",
@@ -681,9 +686,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.reuse_data:
             for filename in ("discard_data.npy", "discard_labels.npy"):
                 upload_artifacts.append((local_out / filename, f"/content/output/{filename}"))
-            local_episodes = local_out / EPISODES_FILENAME
-            if local_episodes.is_file():
-                upload_artifacts.append((local_episodes, f"/content/output/{EPISODES_FILENAME}"))
+            for optional_name in (MASKS_FILENAME, EPISODES_FILENAME):
+                local_optional = local_out / optional_name
+                if local_optional.is_file():
+                    upload_artifacts.append((local_optional, f"/content/output/{optional_name}"))
         if args.resume:
             local_last_ckpt = local_out / LAST_CHECKPOINT_FILENAME
             local_best_model = local_out / "discard_model.keras"
@@ -875,24 +881,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ],
                         step_label=f"Download {filename}",
                     )
-                ep_status, ep_detail = _download_atomic(
-                    colab_prefix=colab_prefix,
-                    session=session,
-                    remote_path=f"/content/output/{EPISODES_FILENAME}",
-                    target_path=local_out / EPISODES_FILENAME,
-                )
-                if ep_status == "not_found":
-                    print(
-                        f"[train-colab] Skipped {EPISODES_FILENAME} "
-                        "(not found on remote VM; legacy dataset).",
-                        flush=True,
+                for optional_name in (MASKS_FILENAME, EPISODES_FILENAME):
+                    opt_status, opt_detail = _download_atomic(
+                        colab_prefix=colab_prefix,
+                        session=session,
+                        remote_path=f"/content/output/{optional_name}",
+                        target_path=local_out / optional_name,
                     )
-                elif ep_status == "error":
-                    print(
-                        f"[train-colab] Warning: failed to download {EPISODES_FILENAME} ({ep_detail})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    if opt_status == "not_found":
+                        print(
+                            f"[train-colab] Skipped {optional_name} "
+                            "(not found on remote VM; legacy dataset).",
+                            flush=True,
+                        )
+                    elif opt_status == "error":
+                        print(
+                            f"[train-colab] Warning: failed to download {optional_name} ({opt_detail})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
             print(f"[train-colab] Done! Trained model saved to: {local_model}", flush=True)
             return 0

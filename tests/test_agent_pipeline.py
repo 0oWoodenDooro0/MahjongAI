@@ -54,12 +54,21 @@ _UNSET_INPUT_SHAPE = object()
 
 
 class _FakeModel:
-    def __init__(self, inputs=None, outputs=None, input_shape=_UNSET_INPUT_SHAPE):
+    def __init__(self, inputs=None, outputs=None, input_shape=_UNSET_INPUT_SHAPE, output_shape=None):
         self.inputs = inputs
         self.outputs = outputs
         self.input_shape = (
             (None, *mahjong_v0.OBSERVATION_SHAPE) if input_shape is _UNSET_INPUT_SHAPE else input_shape
         )
+        if output_shape is None and outputs is not None:
+            # Infer output dim from Activation <- Dense node when constructed by create_discard_model.
+            node = outputs
+            while node is not None and node.op != "Dense" and node.parents:
+                node = node.parents[0]
+            out_dim = node.args[0] if node is not None and node.op == "Dense" else mahjong_v0.ACTION_SPACE_SIZE
+            self.output_shape = (None, out_dim)
+        else:
+            self.output_shape = (None, mahjong_v0.ACTION_SPACE_SIZE) if output_shape is None else output_shape
         self.compiled = None
         self.fit_calls: list[dict] = []
         self.saved_paths: list[str] = []
@@ -87,11 +96,12 @@ class _FakeModel:
         return (0.25, 0.75)
 
 
-def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
+def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE, loaded_output_shape=None):
     loaded_paths: list[str] = []
     tensorboard_log_dirs: list[str] = []
     checkpoint_configs: list[dict] = []
     created_models: list[_FakeModel] = []
+    registered_objects: list[tuple[str | None, str]] = []
 
     def _layer_factory(op_name: str):
         def _build(*args, **kwargs):
@@ -120,6 +130,7 @@ def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
         Flatten = staticmethod(_layer_factory("Flatten"))
         Dense = staticmethod(_layer_factory("Dense"))
         Dropout = staticmethod(_layer_factory("Dropout"))
+        Activation = staticmethod(_layer_factory("Activation"))
         Softmax = staticmethod(_layer_factory("Softmax"))
 
         @staticmethod
@@ -128,11 +139,50 @@ def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
 
     class _Saving:
         @staticmethod
+        def register_keras_serializable(package=None, name=None):
+            def _decorator(obj):
+                registered_objects.append((package, name or obj.__name__))
+                return obj
+
+            return _decorator
+
+        @staticmethod
         def load_model(path):
             loaded_paths.append(str(path))
-            model = _FakeModel(input_shape=loaded_input_shape)
+            model = _FakeModel(input_shape=loaded_input_shape, output_shape=loaded_output_shape)
             created_models.append(model)
             return model
+
+    class _Ops:
+        @staticmethod
+        def shape(x):
+            return np.asarray(x).shape
+
+        @staticmethod
+        def cast(x, dtype):
+            return np.asarray(x, dtype=dtype)
+
+        @staticmethod
+        def where(cond, a, b):
+            return np.where(cond, a, b)
+
+        @staticmethod
+        def log_softmax(x, axis=-1):
+            arr = np.asarray(x, dtype=np.float32)
+            shifted = arr - np.max(arr, axis=axis, keepdims=True)
+            return shifted - np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
+
+        @staticmethod
+        def sum(x, axis=-1):
+            return np.sum(x, axis=axis)
+
+        @staticmethod
+        def argmax(x, axis=-1):
+            return np.argmax(x, axis=axis)
+
+        @staticmethod
+        def equal(a, b):
+            return np.equal(a, b)
 
     class _Callbacks:
         @staticmethod
@@ -184,6 +234,7 @@ def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
             "optimizers": _Optimizers,
             "losses": _Losses,
             "metrics": _Metrics,
+            "ops": _Ops,
         },
     )()
     return fake_keras, {
@@ -191,6 +242,7 @@ def _make_fake_keras(loaded_input_shape=_UNSET_INPUT_SHAPE):
         "tensorboard_log_dirs": tensorboard_log_dirs,
         "checkpoint_configs": checkpoint_configs,
         "created_models": created_models,
+        "registered_objects": registered_objects,
     }
 
 
@@ -242,8 +294,17 @@ class ModuleImportAndCliTest(unittest.TestCase):
             labels = np.load(labels_path)
             self.assertEqual(data.ndim, 3)
             self.assertEqual(data.shape[1:], mahjong_v0.OBSERVATION_SHAPE)
-            self.assertEqual(labels.shape, (len(data), mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(labels.shape, (len(data), mahjong_v0.ACTION_SPACE_SIZE))
             self.assertGreater(len(data), 0)
+            masks_path = data_path.with_name("action_masks.npy")
+            self.assertTrue(masks_path.exists())
+            masks = np.load(masks_path)
+            self.assertEqual(masks.shape, (len(data), mahjong_v0.ACTION_SPACE_SIZE))
+            self.assertEqual(masks.dtype, np.int8)
+            # Every label must be a one-hot legal action under its mask.
+            np.testing.assert_array_equal(labels.sum(axis=1), np.ones(len(data), dtype=np.int64))
+            chosen = np.argmax(labels, axis=1)
+            np.testing.assert_array_equal(masks[np.arange(len(data)), chosen], np.ones(len(data), dtype=np.int8))
             episodes_path = data_path.with_name("discard_episodes.npy")
             self.assertTrue(episodes_path.exists())
             episodes = np.load(episodes_path)
@@ -276,6 +337,7 @@ class MakeTrainDataTest(unittest.TestCase):
                 "move_count": 0,
                 "discard_input": [],
                 "discard_output": [],
+                "action_masks": [],
             }
             with mock.patch.object(agent_module, "run_in_agent", return_value=empty_state):
                 buffer = io.StringIO()
@@ -290,21 +352,35 @@ class MakeTrainDataTest(unittest.TestCase):
 
             data = np.load(data_path)
             labels = np.load(labels_path)
+            masks = np.load(data_path.with_name("action_masks.npy"))
             episodes = np.load(data_path.with_name("discard_episodes.npy"))
             self.assertEqual(data.shape, (0, *mahjong_v0.OBSERVATION_SHAPE))
-            self.assertEqual(labels.shape, (0, mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(labels.shape, (0, mahjong_v0.ACTION_SPACE_SIZE))
+            self.assertEqual(masks.shape, (0, mahjong_v0.ACTION_SPACE_SIZE))
+            self.assertEqual(masks.dtype, np.int8)
             self.assertEqual(episodes.shape, (0,))
             self.assertEqual(episodes.dtype, np.int32)
 
     def test_accumulates_mixed_empty_and_non_empty_episodes(self):
         obs_a = np.full(mahjong_v0.OBSERVATION_SHAPE, 1, dtype=np.int8)
         obs_b = np.full(mahjong_v0.OBSERVATION_SHAPE, 2, dtype=np.int8)
-        lbl_a = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[3]
-        lbl_b = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[7]
+        lbl_a = np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[3]
+        lbl_b = np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[mahjong_v0.PONG_ACTION]
+        mask_a = np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[3]
+        mask_b = (
+            np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[mahjong_v0.PASS_ACTION]
+            + np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[mahjong_v0.PONG_ACTION]
+        )
         episodes = [
-            {"win": True, "move_count": 0, "discard_input": [], "discard_output": []},
-            {"win": False, "move_count": 2, "discard_input": [obs_a, obs_b], "discard_output": [lbl_a, lbl_b]},
-            {"win": True, "move_count": 0, "discard_input": [], "discard_output": []},
+            {"win": True, "move_count": 0, "discard_input": [], "discard_output": [], "action_masks": []},
+            {
+                "win": False,
+                "move_count": 2,
+                "discard_input": [obs_a, obs_b],
+                "discard_output": [lbl_a, lbl_b],
+                "action_masks": [mask_a, mask_b],
+            },
+            {"win": True, "move_count": 0, "discard_input": [], "discard_output": [], "action_masks": []},
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             data_path = Path(tmp_dir) / "out" / "data.npy"
@@ -322,28 +398,34 @@ class MakeTrainDataTest(unittest.TestCase):
 
             data = np.load(data_path)
             labels = np.load(labels_path)
+            masks = np.load(data_path.with_name("action_masks.npy"))
             episodes = np.load(data_path.with_name("discard_episodes.npy"))
             self.assertEqual(data.shape, (2, *mahjong_v0.OBSERVATION_SHAPE))
-            self.assertEqual(labels.shape, (2, mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(labels.shape, (2, mahjong_v0.ACTION_SPACE_SIZE))
+            self.assertEqual(masks.shape, (2, mahjong_v0.ACTION_SPACE_SIZE))
             np.testing.assert_array_equal(data[0], obs_a)
             np.testing.assert_array_equal(data[1], obs_b)
             np.testing.assert_array_equal(labels[0], lbl_a)
             np.testing.assert_array_equal(labels[1], lbl_b)
+            np.testing.assert_array_equal(masks[0], mask_a)
+            np.testing.assert_array_equal(masks[1], mask_b)
             np.testing.assert_array_equal(episodes, np.array([1, 1], dtype=np.int32))
             self.assertEqual(episodes.dtype, np.int32)
 
-    def test_assigns_distinct_episode_ids_and_supports_custom_episodes_path(self):
+    def test_assigns_distinct_episode_ids_and_supports_custom_episodes_and_masks_path(self):
         obs = np.zeros(mahjong_v0.OBSERVATION_SHAPE, dtype=np.int8)
-        lbl = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[0]
+        lbl = np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[0]
+        msk = lbl.copy()
         episodes_data = [
-            {"win": False, "move_count": 2, "discard_input": [obs, obs], "discard_output": [lbl, lbl]},
-            {"win": True, "move_count": 1, "discard_input": [obs], "discard_output": [lbl]},
-            {"win": False, "move_count": 3, "discard_input": [obs, obs, obs], "discard_output": [lbl, lbl, lbl]},
+            {"win": False, "move_count": 2, "discard_input": [obs, obs], "discard_output": [lbl, lbl], "action_masks": [msk, msk]},
+            {"win": True, "move_count": 1, "discard_input": [obs], "discard_output": [lbl], "action_masks": [msk]},
+            {"win": False, "move_count": 3, "discard_input": [obs, obs, obs], "discard_output": [lbl, lbl, lbl], "action_masks": [msk, msk, msk]},
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             data_path = Path(tmp_dir) / "d" / "data.npy"
             labels_path = Path(tmp_dir) / "l" / "labels.npy"
             episodes_path = Path(tmp_dir) / "e" / "nested" / "ep.npy"
+            masks_path = Path(tmp_dir) / "m" / "nested" / "masks.npy"
             with mock.patch.object(agent_module, "run_in_agent", side_effect=episodes_data):
                 with contextlib.redirect_stdout(io.StringIO()):
                     make_train_data(
@@ -351,15 +433,45 @@ class MakeTrainDataTest(unittest.TestCase):
                         data_path=data_path,
                         labels_path=labels_path,
                         episodes_path=episodes_path,
+                        masks_path=masks_path,
                         times=3,
                     )
             loaded_eps = np.load(episodes_path)
+            loaded_masks = np.load(masks_path)
             self.assertEqual(loaded_eps.dtype, np.int32)
             np.testing.assert_array_equal(loaded_eps, np.array([0, 0, 1, 2, 2, 2], dtype=np.int32))
+            self.assertEqual(loaded_masks.shape, (6, mahjong_v0.ACTION_SPACE_SIZE))
+
+    def test_run_in_agent_records_both_discard_and_call_offer_steps(self):
+        from agent import ShantenAgent, run_in_agent
+
+        saw_call_offer = False
+        saw_discard = False
+        for seed in range(15):
+            state = run_in_agent(ShantenAgent(), seed=seed)
+            masks = np.asarray(state["action_masks"], dtype=np.int8)
+            labels = np.asarray(state["discard_output"], dtype=np.int8)
+            inputs = np.asarray(state["discard_input"], dtype=np.int8)
+            self.assertEqual(len(inputs), len(labels))
+            self.assertEqual(len(inputs), len(masks))
+            self.assertEqual(inputs.shape[1:], mahjong_v0.OBSERVATION_SHAPE)
+            self.assertEqual(labels.shape[1:], (mahjong_v0.ACTION_SPACE_SIZE,))
+            self.assertEqual(masks.shape[1:], (mahjong_v0.ACTION_SPACE_SIZE,))
+            np.testing.assert_array_equal(labels.sum(axis=1), np.ones(len(labels), dtype=np.int64))
+            chosen = np.argmax(labels, axis=1)
+            np.testing.assert_array_equal(masks[np.arange(len(labels)), chosen], np.ones(len(labels), dtype=np.int8))
+            if np.any(chosen < mahjong_v0.NUM_TILE_ACTIONS):
+                saw_discard = True
+            if np.any(chosen >= mahjong_v0.NUM_TILE_ACTIONS):
+                saw_call_offer = True
+            if saw_discard and saw_call_offer:
+                break
+        self.assertTrue(saw_discard, "Expected discard decisions in collected 39-action steps")
+        self.assertTrue(saw_call_offer, "Expected call/pass decisions in collected 39-action steps")
 
     def test_seed_progresses_per_episode_and_none_seed_passes_none(self):
         def _episode(win: bool, move_count: int) -> dict:
-            return {"win": win, "move_count": move_count, "discard_input": [], "discard_output": []}
+            return {"win": win, "move_count": move_count, "discard_input": [], "discard_output": [], "action_masks": []}
 
         states = [_episode(True, 1), _episode(False, 3), _episode(True, 7)]
         recorded_seeds: list[int | None] = []
@@ -399,9 +511,11 @@ class MakeTrainDataTest(unittest.TestCase):
 
             data = np.load(data_path)
             labels = np.load(labels_path)
+            masks = np.load(data_path.with_name("action_masks.npy"))
             episodes = np.load(data_path.with_name("discard_episodes.npy"))
             self.assertEqual(data.shape, (0, *mahjong_v0.OBSERVATION_SHAPE))
-            self.assertEqual(labels.shape, (0, mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(labels.shape, (0, mahjong_v0.ACTION_SPACE_SIZE))
+            self.assertEqual(masks.shape, (0, mahjong_v0.ACTION_SPACE_SIZE))
             self.assertEqual(episodes.shape, (0,))
             self.assertEqual(episodes.dtype, np.int32)
 
@@ -411,6 +525,7 @@ class MakeTrainDataTest(unittest.TestCase):
             "move_count": 1,
             "discard_input": [np.zeros(mahjong_v0.OBSERVATION_SHAPE, dtype=np.int8)],
             "discard_output": [],
+            "action_masks": [],
         }
         with tempfile.TemporaryDirectory() as tmp_dir:
             data_path = Path(tmp_dir) / "out" / "data.npy"
@@ -420,6 +535,7 @@ class MakeTrainDataTest(unittest.TestCase):
                     make_train_data(RandomAgent(), data_path=data_path, labels_path=labels_path, times=1)
             self.assertFalse(data_path.exists())
             self.assertFalse(labels_path.exists())
+            self.assertFalse(data_path.with_name("action_masks.npy").exists())
             self.assertFalse(data_path.with_name("discard_episodes.npy").exists())
 
     def test_summary_lines_match_run_agent_in_times(self):
@@ -437,6 +553,7 @@ class MakeTrainDataTest(unittest.TestCase):
                 if with_discards:
                     state["discard_input"] = []
                     state["discard_output"] = []
+                    state["action_masks"] = []
                 return state
 
             _fake_run.recorded = []
@@ -731,9 +848,11 @@ class TrainPipelineTest(unittest.TestCase):
             episode_ids = np.repeat(np.arange(10, dtype=np.int32), 3)
             data = np.zeros((30, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
             data[:, 0, 0] = episode_ids
-            labels = np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:30]
+            labels = np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[:30]
+            masks = np.ones((30, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
             np.save(data_path, data)
             np.save(labels_path, labels)
+            np.save(root / "action_masks.npy", masks)
             np.save(episodes_path, episode_ids)
 
             stderr_buf = io.StringIO()
@@ -1104,7 +1223,8 @@ class TrainPipelineTest(unittest.TestCase):
             state_path = root / "training_state.json"
 
             np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
-            np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+            np.save(labels_path, np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[:20])
+            np.save(root / "action_masks.npy", np.ones((20, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8))
             last_ckpt_path.write_text("done-ckpt", encoding="utf-8")
             state_path.write_text(json.dumps({"completed_epoch": 10}), encoding="utf-8")
 
@@ -1155,7 +1275,8 @@ class NoValidationSplitTest(unittest.TestCase):
                     model_path = root / "discard_model.keras"
                     last_ckpt_path = root / "last_checkpoint.keras"
                     np.save(data_path, np.zeros((20, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
-                    np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:20])
+                    np.save(labels_path, np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[:20])
+                    np.save(root / "action_masks.npy", np.ones((20, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8))
                     if not fresh:
                         model_path.write_text("prior-best", encoding="utf-8")
                         last_ckpt_path.write_text("prior-last", encoding="utf-8")
@@ -1427,19 +1548,20 @@ class ModelInputShapeValidationTest(unittest.TestCase):
 
 
 class DiscardModelArchitectureTest(unittest.TestCase):
-    def test_dropout_precedes_output_dense_and_softmax(self):
+    def test_dropout_precedes_output_dense_and_float32_logits(self):
         fake_keras, _ = _make_fake_keras()
         with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
             model = create_discard_model()
 
-        # Walk back from Softmax output to Flatten.
-        softmax_node = model.outputs
-        self.assertEqual(softmax_node.op, "Softmax")
-        self.assertEqual(softmax_node.kwargs.get("dtype"), "float32")
+        # Walk back from float32 linear logits Activation output to Flatten.
+        output_node = model.outputs
+        self.assertEqual(output_node.op, "Activation")
+        self.assertEqual(output_node.args, ("linear",))
+        self.assertEqual(output_node.kwargs.get("dtype"), "float32")
 
-        dense_node = softmax_node.parents[0]
+        dense_node = output_node.parents[0]
         self.assertEqual(dense_node.op, "Dense")
-        self.assertEqual(dense_node.args, (mahjong_v0.NUM_TILE_ACTIONS,))
+        self.assertEqual(dense_node.args, (mahjong_v0.ACTION_SPACE_SIZE,))
 
         dropout_node = dense_node.parents[0]
         self.assertEqual(dropout_node.op, "Dropout")
@@ -1450,6 +1572,118 @@ class DiscardModelArchitectureTest(unittest.TestCase):
 
         self.assertEqual(model.inputs.op, "Input")
         self.assertEqual(model.inputs.kwargs["shape"], mahjong_v0.OBSERVATION_SHAPE)
+
+    def test_masked_loss_and_accuracy_ignore_illegal_actions_and_register_serializable(self):
+        fake_keras, tracker = _make_fake_keras()
+        custom = agent_module._get_masked_custom_objects(fake_keras)
+        loss_fn = custom["masked_softmax_crossentropy"]
+        acc_fn = custom["categorical_accuracy"]
+        self.assertIn(("mahjongai", "masked_softmax_crossentropy"), tracker["registered_objects"])
+        self.assertIn(("mahjongai", "categorical_accuracy"), tracker["registered_objects"])
+
+        # Legal actions: {2, 35}. Target: 35. Illegal action 0 has huge logit +50.
+        num_actions = mahjong_v0.ACTION_SPACE_SIZE
+        logits = np.zeros((2, num_actions), dtype=np.float32)
+        logits[0, 0] = 50.0  # illegal huge logit must not affect loss or accuracy
+        logits[0, 2] = 1.0
+        logits[0, 35] = 3.0  # legal winner & target
+        logits[1, 0] = 50.0  # illegal huge logit
+        logits[1, 2] = 4.0  # legal wrong prediction
+        logits[1, 35] = 1.0  # legal target
+
+        labels = np.zeros((2, num_actions), dtype=np.float32)
+        labels[0, 35] = 1.0
+        labels[1, 35] = 1.0
+        masks = np.zeros((2, num_actions), dtype=np.float32)
+        masks[:, [2, 35]] = 1.0
+        packed_y = np.concatenate([labels, masks], axis=1)
+
+        losses = loss_fn(packed_y, logits)
+        # Exact legal-only softmax CE: -log(e^z_t / (e^z_2 + e^z_35))
+        expected_0 = -np.log(np.exp(3.0) / (np.exp(1.0) + np.exp(3.0)))
+        expected_1 = -np.log(np.exp(1.0) / (np.exp(4.0) + np.exp(1.0)))
+        np.testing.assert_allclose(losses, [expected_0, expected_1], rtol=1e-5, atol=1e-5)
+
+        # Changing illegal logit must not change loss (zero gradient w.r.t. illegal logits).
+        logits_perturbed = logits.copy()
+        logits_perturbed[:, 0] = -1000.0
+        np.testing.assert_allclose(loss_fn(packed_y, logits_perturbed), losses, rtol=1e-6, atol=1e-6)
+
+        accs = acc_fn(packed_y, logits)
+        np.testing.assert_array_equal(accs, np.array([1.0, 0.0], dtype=np.float32))
+
+    def test_train_unified_39_action_packs_masks_and_compiles_masked_loss(self):
+        fake_keras, tracker = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            data_path = root / "discard_data.npy"
+            labels_path = root / "discard_labels.npy"
+            masks_path = root / "action_masks.npy"
+            episodes_path = root / "discard_episodes.npy"
+
+            n = 20
+            obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            labels = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+            masks = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+            for i in range(n):
+                if i % 2 == 0:
+                    labels[i, i % 10] = 1
+                    masks[i, [i % 10, (i + 1) % 10]] = 1
+                else:
+                    labels[i, mahjong_v0.PONG_ACTION] = 1
+                    masks[i, [mahjong_v0.PASS_ACTION, mahjong_v0.PONG_ACTION]] = 1
+            np.save(data_path, obs)
+            np.save(labels_path, labels)
+            np.save(masks_path, masks)
+            np.save(episodes_path, np.repeat(np.arange(10, dtype=np.int32), 2))
+
+            with (
+                mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                train(
+                    data_path=data_path,
+                    labels_path=labels_path,
+                    model_path=root / "model.keras",
+                    log_dir=root / "logs",
+                    fresh=True,
+                )
+
+            model = tracker["created_models"][0]
+            self.assertEqual(model.output_shape, (None, mahjong_v0.ACTION_SPACE_SIZE))
+            fit_ds = model.fit_calls[0]["train_ds"]
+            self.assertEqual(fit_ds.labels.shape[1], 2 * mahjong_v0.ACTION_SPACE_SIZE)
+            self.assertEqual(model.compiled["loss"].__name__, "masked_softmax_crossentropy")
+            self.assertEqual(model.compiled["metrics"][0].__name__, "categorical_accuracy")
+
+    def test_train_rejects_missing_masks_for_39_action_dataset(self):
+        fake_keras, _ = _make_fake_keras()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            np.save(root / "discard_data.npy", np.zeros((10, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
+            np.save(root / "discard_labels.npy", np.eye(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)[:10])
+            np.save(root / "discard_episodes.npy", np.repeat(np.arange(5, dtype=np.int32), 2))
+
+            with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                with self.assertRaises(FileNotFoundError):
+                    train(
+                        data_path=root / "discard_data.npy",
+                        labels_path=root / "discard_labels.npy",
+                        model_path=root / "model.keras",
+                        log_dir=root / "logs",
+                        fresh=True,
+                    )
+
+    def test_load_model_rejects_invalid_output_shape(self):
+        for bad_out in [(None, 10), (None, 42), (None, 34, 1)]:
+            with self.subTest(output_shape=bad_out):
+                fake_keras, _ = _make_fake_keras(loaded_output_shape=bad_out)
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    ckpt = Path(tmp_dir) / "bad_out.keras"
+                    ckpt.write_text("bad", encoding="utf-8")
+                    with mock.patch.object(agent_module, "_require_ml", return_value=(fake_keras, FakeDataset)):
+                        with self.assertRaises(ValueError):
+                            load_model(ckpt)
 
     def test_model_is_lightweight_tile_axis_backbone(self):
         fake_keras, _ = _make_fake_keras()
@@ -1480,8 +1714,12 @@ class DiscardModelArchitectureTest(unittest.TestCase):
     def test_tile_axis_param_count_within_budget(self):
         count = agent_module.tile_axis_model_param_count()
         self.assertLess(count, 1_500_000)
-        # 39-action extension (#91) stays within budget as well.
-        self.assertLess(agent_module.tile_axis_model_param_count(output_dim=39), 1_500_000)
+        # Legacy 34-action head stays within budget as well.
+        self.assertLess(agent_module.tile_axis_model_param_count(output_dim=34), 1_500_000)
+        self.assertGreater(
+            agent_module.tile_axis_model_param_count(output_dim=39),
+            agent_module.tile_axis_model_param_count(output_dim=34),
+        )
 
     def test_load_model_loads_existing_checkpoint_or_creates_new(self):
         fake_keras, tracker = _make_fake_keras()
@@ -1495,7 +1733,8 @@ class DiscardModelArchitectureTest(unittest.TestCase):
                 created = load_model(missing)
 
             self.assertEqual(tracker["loaded_paths"], [str(existing)])
-            self.assertEqual(created.outputs.op, "Softmax")
+            self.assertEqual(created.outputs.op, "Activation")
+            self.assertEqual(created.output_shape, (None, mahjong_v0.ACTION_SPACE_SIZE))
 
 
 if __name__ == "__main__":

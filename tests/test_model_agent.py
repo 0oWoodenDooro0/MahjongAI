@@ -31,6 +31,18 @@ class TestModelAgentInit(unittest.TestCase):
         fake_keras.saving.load_model.assert_called_once_with("checkpoints/discard.keras")
         self.assertIs(policy.discard_model, sentinel_model)
 
+    def test_init_rejects_invalid_model_output_shape(self):
+        for bad_shape in ((None, 10), (None, 42), (None, 39, 1)):
+            with self.subTest(output_shape=bad_shape):
+                bad_model = mock.Mock(output_shape=bad_shape)
+                fake_keras = mock.Mock()
+                fake_keras.saving.load_model.return_value = bad_model
+                with mock.patch(
+                    "agent.algorithmAgent._require_ml", return_value=(fake_keras, object())
+                ):
+                    with self.assertRaises(ValueError):
+                        ModelAgent("checkpoints/bad.keras")
+
     def test_init_falls_back_to_weights_archive_on_cross_version_deserialization_error(self):
         import contextlib
         import io
@@ -43,7 +55,7 @@ class TestModelAgentInit(unittest.TestCase):
             "GlorotUniform.__init__() got an unexpected keyword argument 'input_axes'"
         )
         loaded_weights_bytes: list[bytes] = []
-        fallback_model = mock.Mock()
+        fallback_model = mock.Mock(output_shape=(None, mahjong_v0.ACTION_SPACE_SIZE))
         fallback_model.load_weights.side_effect = lambda p: loaded_weights_bytes.append(Path(p).read_bytes())
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -54,13 +66,31 @@ class TestModelAgentInit(unittest.TestCase):
 
             with (
                 mock.patch("agent.algorithmAgent._require_ml", return_value=(fake_keras, object())),
-                mock.patch("agent.agent.create_discard_model", return_value=fallback_model),
+                mock.patch("agent.agent.create_discard_model", return_value=fallback_model) as mock_create,
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 policy = ModelAgent(str(ckpt))
 
             self.assertIs(policy.discard_model, fallback_model)
             self.assertEqual(loaded_weights_bytes, [b"fake-hdf5-weights"])
+            mock_create.assert_called_once_with(output_dim=mahjong_v0.ACTION_SPACE_SIZE)
+
+            # Legacy 34-output archive config.json preserves output_dim=34 on fallback.
+            legacy_ckpt = Path(tmp_dir) / "legacy34.keras"
+            legacy_model = mock.Mock(output_shape=(None, mahjong_v0.NUM_TILE_ACTIONS))
+            with zipfile.ZipFile(legacy_ckpt, "w") as zf:
+                zf.writestr(
+                    "config.json",
+                    '{"config": {"layers": [{"class_name": "Dense", "config": {"units": 34}}]}}',
+                )
+                zf.writestr("model.weights.h5", b"legacy-weights")
+            with (
+                mock.patch("agent.algorithmAgent._require_ml", return_value=(fake_keras, object())),
+                mock.patch("agent.agent.create_discard_model", return_value=legacy_model) as mock_create_legacy,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ModelAgent(str(legacy_ckpt))
+            mock_create_legacy.assert_called_once_with(output_dim=mahjong_v0.NUM_TILE_ACTIONS)
 
             # Non-zip or missing weights file must still propagate the original deserialization error.
             bad_ckpt = Path(tmp_dir) / "corrupt.keras"
@@ -187,11 +217,84 @@ class TestModelAgentAction(unittest.TestCase):
         obs = make_call_obs(mahjong_v0.PASS_ACTION, mahjong_v0.PONG_ACTION)
 
         policy, stub = make_model_agent(np.zeros(mahjong_v0.NUM_TILE_ACTIONS))
+        policy.discard_model.output_shape = (None, mahjong_v0.NUM_TILE_ACTIONS)
         result = policy.action(agent="player_0", observation_space=obs)
 
         self.assertEqual(stub.calls, 0)
         self.assertEqual(result[mahjong_v0.PASS_ACTION], 0)
         self.assertEqual(result[mahjong_v0.PONG_ACTION], 1)
+
+    def test_unified_39_action_model_queries_neural_policy_for_call_or_pass_and_discards(self):
+        # Offer PASS vs PONG; model prefers PASS over PONG -> must return PASS (not _accept_mask).
+        obs_pass = make_call_obs(mahjong_v0.PASS_ACTION, mahjong_v0.PONG_ACTION)
+        pass_logits = np.full(mahjong_v0.ACTION_SPACE_SIZE, -5.0, dtype=np.float32)
+        pass_logits[int(Tile.C1)] = 99.0  # illegal discard logit must be ignored
+        pass_logits[mahjong_v0.PASS_ACTION] = 2.0
+        pass_logits[mahjong_v0.PONG_ACTION] = 0.5
+        pass_logits[mahjong_v0.CHOW_ACTION] = 10.0  # illegal call logit must be ignored
+
+        policy, stub = make_model_agent(pass_logits)
+        policy.discard_model.output_shape = (None, mahjong_v0.ACTION_SPACE_SIZE)
+        result = policy.action(agent="player_0", observation_space=obs_pass)
+        self.assertEqual(stub.calls, 1)
+        self.assertEqual(int(result.sum()), 1)
+        self.assertEqual(int(np.argmax(result)), mahjong_v0.PASS_ACTION)
+
+        # Offer PASS vs CHOW; model prefers CHOW -> must return CHOW.
+        obs_chow = make_call_obs(mahjong_v0.PASS_ACTION, mahjong_v0.CHOW_ACTION)
+        chow_logits = np.full(mahjong_v0.ACTION_SPACE_SIZE, -5.0, dtype=np.float32)
+        chow_logits[mahjong_v0.PASS_ACTION] = -1.0
+        chow_logits[mahjong_v0.CHOW_ACTION] = 3.0
+        policy_chow, stub_chow = make_model_agent(chow_logits)
+        policy_chow.discard_model.output_shape = (None, mahjong_v0.ACTION_SPACE_SIZE)
+        result_chow = policy_chow.action(agent="player_1", observation_space=obs_chow)
+        self.assertEqual(stub_chow.calls, 1)
+        self.assertEqual(int(np.argmax(result_chow)), mahjong_v0.CHOW_ACTION)
+
+        # Discard turn on 39-action model masks out call bits (34..38) even if higher.
+        obs_disc = make_discard_obs(legal_tiles=[Tile.C2, Tile.D4])
+        disc_logits = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.float32)
+        disc_logits[mahjong_v0.PONG_ACTION] = 50.0  # illegal call
+        disc_logits[int(Tile.C2)] = 1.0
+        disc_logits[int(Tile.D4)] = 2.5
+        policy_disc, _ = make_model_agent(disc_logits)
+        policy_disc.discard_model.output_shape = (None, mahjong_v0.ACTION_SPACE_SIZE)
+        result_disc = policy_disc.action(agent="player_2", observation_space=obs_disc)
+        self.assertEqual(int(result_disc.sum()), 1)
+        self.assertEqual(int(np.argmax(result_disc)), int(Tile.D4))
+
+    def test_win_offer_is_always_accepted_deterministically_for_39_and_34_models(self):
+        obs_win = make_call_obs(mahjong_v0.PASS_ACTION, mahjong_v0.WIN_ACTION)
+        pass_preferred = np.full(mahjong_v0.ACTION_SPACE_SIZE, -10.0, dtype=np.float32)
+        pass_preferred[mahjong_v0.PASS_ACTION] = 100.0  # model tries to pass on WIN
+        pass_preferred[mahjong_v0.WIN_ACTION] = -100.0
+
+        for dim in (mahjong_v0.ACTION_SPACE_SIZE, mahjong_v0.NUM_TILE_ACTIONS):
+            with self.subTest(output_dim=dim):
+                policy, stub = make_model_agent(pass_preferred[:dim])
+                policy.discard_model.output_shape = (None, dim)
+                result = policy.action(agent="player_0", observation_space=obs_win)
+                self.assertEqual(stub.calls, 0)
+                self.assertEqual(int(result.sum()), 1)
+                self.assertEqual(int(np.argmax(result)), mahjong_v0.WIN_ACTION)
+
+    def test_invalid_prediction_vector_length_raises_value_error(self):
+        obs = make_discard_obs(legal_tiles=[Tile.C2])
+        policy, _ = make_model_agent(np.zeros(12, dtype=np.float32))
+        with self.assertRaises(ValueError):
+            policy.action(agent="player_0", observation_space=obs)
+
+    def test_full_episode_with_unified_39_action_model(self):
+        outputs = [
+            np.linspace(-1.0, 1.0, mahjong_v0.ACTION_SPACE_SIZE, dtype=np.float32),
+            np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.float32),
+            np.full(mahjong_v0.ACTION_SPACE_SIZE, np.nan, dtype=np.float32),
+        ]
+        policy, stub = make_model_agent(*outputs, cycle=True)
+        policy.discard_model.output_shape = (None, mahjong_v0.ACTION_SPACE_SIZE)
+        state = run_in_agent(policy, seed=0)
+        self.assertGreater(state["move_count"], 0)
+        self.assertGreater(stub.calls, 0)
 
     def test_full_episode_with_degenerate_predictions_never_emits_illegal_discard(self):
         # Cycle through all-zero, all-NaN, negative logits, and illegal-C1 NaN/Inf

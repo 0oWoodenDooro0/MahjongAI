@@ -19,11 +19,12 @@ from .algorithmAgent import (
 )
 from .shanten_agent import ShantenAgent
 from env import mahjong_v0
-from mahjong import Action
 
 DEFAULT_DATA_DIR = Path("data")
 DEFAULT_DATA_PATH = DEFAULT_DATA_DIR / "discard_data.npy"
 DEFAULT_LABELS_PATH = DEFAULT_DATA_DIR / "discard_labels.npy"
+MASKS_FILENAME = "action_masks.npy"
+DEFAULT_MASKS_PATH = DEFAULT_DATA_DIR / MASKS_FILENAME
 EPISODES_FILENAME = "discard_episodes.npy"
 DEFAULT_EPISODES_PATH = DEFAULT_DATA_DIR / EPISODES_FILENAME
 DEFAULT_MODEL_PATH = DEFAULT_DATA_DIR / "discard_model.keras"
@@ -32,6 +33,10 @@ DEFAULT_BATCH_SIZE = 32
 DEFAULT_SPLIT_SEED = 42
 LAST_CHECKPOINT_FILENAME = "last_checkpoint.keras"
 TRAINING_STATE_FILENAME = "training_state.json"
+
+
+def get_masks_path(data_path: str | os.PathLike[str] = DEFAULT_DATA_PATH) -> Path:
+    return Path(data_path).with_name(MASKS_FILENAME)
 
 
 def get_episodes_path(data_path: str | os.PathLike[str] = DEFAULT_DATA_PATH) -> Path:
@@ -175,9 +180,65 @@ def _ensure_parent_dir(path: str | os.PathLike[str]) -> Path:
 # ``_TILE_AXIS_BLOCKS`` in sync with ``tile_axis_model_param_count`` below.
 _TILE_AXIS_CHANNELS = 128
 _TILE_AXIS_BLOCKS = 8
+SUPPORTED_MODEL_OUTPUT_DIMS = (mahjong_v0.NUM_TILE_ACTIONS, mahjong_v0.ACTION_SPACE_SIZE)
+_MASK_NEG_INF = -1e9
+_CUSTOM_OBJECTS_CACHE: dict[int, dict[str, Any]] = {}
 
 
-def tile_axis_model_param_count(output_dim: int = mahjong_v0.NUM_TILE_ACTIONS) -> int:
+def _get_masked_custom_objects(keras_module: Any) -> dict[str, Any]:
+    """Build and register backend-agnostic masked softmax CE loss and accuracy metric.
+
+    Expects ``y_true`` packed as ``[one_hot_target (K), action_mask (K)]`` and
+    ``y_pred`` as raw logits of shape ``(batch, K)``. Masking logits with
+    ``-1e9`` before ``log_softmax`` gives illegal actions exact zero probability
+    and zero gradient while keeping standard Keras ``.keras`` serialization
+    (no Python ``Lambda`` layers).
+    """
+    cache_key = id(keras_module)
+    cached = _CUSTOM_OBJECTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    saving = getattr(keras_module, "saving", None)
+    register = getattr(saving, "register_keras_serializable", None)
+
+    def _register(name: str):
+        if callable(register):
+            return register(package="mahjongai", name=name)
+        return lambda fn: fn
+
+    @_register("masked_softmax_crossentropy")
+    def masked_softmax_crossentropy(y_true, y_pred):
+        ops = keras_module.ops
+        num_actions = ops.shape(y_pred)[-1]
+        targets = ops.cast(y_true[:, :num_actions], "float32")
+        mask = ops.cast(y_true[:, num_actions:], "float32")
+        logits = ops.cast(y_pred, "float32")
+        masked_logits = ops.where(mask > 0, logits, ops.cast(_MASK_NEG_INF, "float32"))
+        log_probs = ops.log_softmax(masked_logits, axis=-1)
+        return -ops.sum(targets * log_probs, axis=-1)
+
+    @_register("categorical_accuracy")
+    def categorical_accuracy(y_true, y_pred):
+        ops = keras_module.ops
+        num_actions = ops.shape(y_pred)[-1]
+        targets = ops.cast(y_true[:, :num_actions], "float32")
+        mask = ops.cast(y_true[:, num_actions:], "float32")
+        logits = ops.cast(y_pred, "float32")
+        masked_logits = ops.where(mask > 0, logits, ops.cast(_MASK_NEG_INF, "float32"))
+        pred_idx = ops.argmax(masked_logits, axis=-1)
+        true_idx = ops.argmax(targets, axis=-1)
+        return ops.cast(ops.equal(pred_idx, true_idx), "float32")
+
+    objects = {
+        "masked_softmax_crossentropy": masked_softmax_crossentropy,
+        "categorical_accuracy": categorical_accuracy,
+    }
+    _CUSTOM_OBJECTS_CACHE[cache_key] = objects
+    return objects
+
+
+def tile_axis_model_param_count(output_dim: int = mahjong_v0.ACTION_SPACE_SIZE) -> int:
     """Analytic trainable-parameter count of :func:`create_discard_model`.
 
     Mirrors the tile-axis architecture (stem Conv1D, residual blocks, global
@@ -203,15 +264,20 @@ def tile_axis_model_param_count(output_dim: int = mahjong_v0.NUM_TILE_ACTIONS) -
     return params
 
 
-def create_discard_model(output_dim: int = mahjong_v0.NUM_TILE_ACTIONS):
-    """Lightweight tile-axis discard model (issue #88).
+def create_discard_model(output_dim: int = mahjong_v0.ACTION_SPACE_SIZE):
+    """Lightweight tile-axis unified policy model (issues #88 and #91).
 
     Transposes the ``(26, 34)`` seat-relative observation onto the tile axis and
     runs suit-agnostic ``Conv1D`` residual blocks with global context fusion,
-    projecting one probability per tile. Uses only standard Keras layers so the
-    saved ``.keras`` archive stays deserializable across versions. ``output_dim``
-    defaults to the 34 discard classes (issue #91 extends it to 39 actions).
+    projecting float32 logits for all ``output_dim`` actions (default ``39``:
+    34 discards + ``PASS``/``CHOW``/``PONG``/``KONG``/``WIN``). Uses only
+    standard Keras layers so the saved ``.keras`` archive stays deserializable
+    across versions.
     """
+    if output_dim not in SUPPORTED_MODEL_OUTPUT_DIMS:
+        raise ValueError(
+            f"Unsupported output_dim {output_dim!r}; expected one of {SUPPORTED_MODEL_OUTPUT_DIMS}."
+        )
     keras, _dataset = _require_ml()
     layers = keras.layers
     Model = keras.Model
@@ -234,14 +300,32 @@ def create_discard_model(output_dim: int = mahjong_v0.NUM_TILE_ACTIONS):
     context = layers.RepeatVector(mahjong_v0.OBSERVATION_SHAPE[1])(context)
     state = layers.Concatenate()([state, context])
     state = layers.Conv1D(channels, 1, activation="relu")(state)
-    # Per-tile projection -> one score per tile.
+    # Per-tile projection -> one score per tile -> unified action logits.
     state = layers.Conv1D(1, 1)(state)
     flatten = layers.Flatten()(state)
     dropout = layers.Dropout(0.2)(flatten)
     dense = layers.Dense(output_dim)(dropout)
-    outputs = layers.Softmax(dtype="float32")(dense)
+    outputs = layers.Activation("linear", dtype="float32")(dense)
     model = Model(inputs=inputs, outputs=outputs)
     return model
+
+
+def _validate_model_output_shape(model: Any, source_path: Path) -> int | None:
+    output_shape = getattr(model, "output_shape", None)
+    if output_shape is None:
+        return None
+    valid = (
+        isinstance(output_shape, tuple)
+        and len(output_shape) == 2
+        and output_shape[1] in SUPPORTED_MODEL_OUTPUT_DIMS
+    )
+    if not valid:
+        raise ValueError(
+            f"Model at {source_path} has incompatible output_shape {output_shape!r}; "
+            f"expected (None, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS} "
+            "(legacy 34-action discard or unified 39-action policy per ADR-0001)."
+        )
+    return int(output_shape[1])
 
 
 def _validate_model_input_shape(model: Any, source_path: Path) -> None:
@@ -263,10 +347,12 @@ def _validate_model_input_shape(model: Any, source_path: Path) -> None:
 
 def load_model(path: str | os.PathLike[str] = DEFAULT_MODEL_PATH):
     keras, _dataset = _require_ml()
+    _get_masked_custom_objects(keras)
     target = Path(path)
     if target.exists():
         model = _load_keras_model_with_fallback(target, keras)
         _validate_model_input_shape(model, target)
+        _validate_model_output_shape(model, target)
         return model
     return create_discard_model()
 
@@ -276,25 +362,31 @@ def run_in_agent(_agent: Agent, render_mode=None, seed=None) -> Dict[str, Any]:
     env.reset(seed=seed)
     discard_input = []
     discard_output = []
+    action_masks = []
     for agent in env.agent_iter():
         observation, _, termination, truncation, info = env.last()
         if termination or truncation:
             env.step(None)
             continue
+        action_mask = np.asarray(observation["action_mask"], dtype=np.int8).copy()
         action_predict = _agent.action(
             agent=agent,
             action_space=env.action_space(agent),
             observation_space=observation,
             info=info,
         )
-        action = env.action_space(agent).sample(action_predict)
-        if info.get("action_type") == Action.DISCARD:
+        action = int(env.action_space(agent).sample(action_predict))
+        if np.any(action_mask):
+            label = np.zeros(mahjong_v0.ACTION_SPACE_SIZE, dtype=np.int8)
+            label[action] = 1
             discard_input.append(observation["observation"])
-            discard_output.append(action_predict[: mahjong_v0.NUM_TILE_ACTIONS])
+            discard_output.append(label)
+            action_masks.append(action_mask)
         env.step(action)
     state = env.unwrapped.game.state
     state["discard_input"] = discard_input
     state["discard_output"] = discard_output
+    state["action_masks"] = action_masks
     env.close()
     return state
 
@@ -310,6 +402,48 @@ def load_np_data(path: str | os.PathLike[str], shape: SupportsIndex | Sequence[S
     if target.exists():
         return np.load(file=target)
     return np.empty(shape=shape)
+
+
+def load_action_masks(
+    *,
+    data_path: str | os.PathLike[str],
+    masks_path: str | os.PathLike[str] | None,
+    expected_length: int,
+    action_dim: int,
+    warning_prefix: str = "[train]",
+) -> np.ndarray | None:
+    """Load and validate per-sample ``(N, action_dim)`` action masks.
+
+    For legacy 34-class discard datasets without an action-mask file, warns on
+    stderr and returns ``None`` so callers can derive legal discard bits from
+    observation plane 0. For 39-action datasets (or when ``masks_path`` is
+    explicitly passed), raises :class:`FileNotFoundError` when missing.
+    """
+    if masks_path is not None:
+        target = Path(masks_path)
+        if not target.exists():
+            raise FileNotFoundError(f"Action masks file not found: {target}")
+    else:
+        target = get_masks_path(data_path)
+        if not target.exists():
+            if action_dim == mahjong_v0.NUM_TILE_ACTIONS:
+                print(
+                    f"{warning_prefix} Warning: action masks file not found at {target}; "
+                    "using observation plane 0 as legal discard mask (legacy 34-class dataset).",
+                    file=sys.stderr,
+                )
+                return None
+            raise FileNotFoundError(
+                f"Action masks file not found at {target} (required for {action_dim}-action dataset)."
+            )
+
+    masks = np.load(file=target)
+    if masks.ndim != 2 or masks.shape != (expected_length, action_dim):
+        raise ValueError(
+            f"Action masks shape mismatch at {target}: expected ({expected_length}, {action_dim}), "
+            f"got {masks.shape}."
+        )
+    return masks
 
 
 def load_episode_ids(
@@ -388,9 +522,11 @@ def make_train_data(
     times: int = 1,
     seed: int | None = None,
     episodes_path: str | os.PathLike[str] | None = None,
+    masks_path: str | os.PathLike[str] | None = None,
 ):
     discard_inputs: list[np.ndarray] = []
     discard_outputs: list[np.ndarray] = []
+    action_masks_list: list[np.ndarray] = []
     episode_ids_list: list[int] = []
     next_episode_id = 0
 
@@ -398,12 +534,15 @@ def make_train_data(
         nonlocal next_episode_id
         episode_inputs = state["discard_input"]
         episode_outputs = state["discard_output"]
-        if len(episode_inputs) != len(episode_outputs):
+        episode_masks = state["action_masks"]
+        if len(episode_inputs) != len(episode_outputs) or len(episode_inputs) != len(episode_masks):
             raise ValueError(
-                f"Episode discard inputs ({len(episode_inputs)}) and outputs ({len(episode_outputs)}) must have equal length"
+                f"Episode inputs ({len(episode_inputs)}), outputs ({len(episode_outputs)}), "
+                f"and action masks ({len(episode_masks)}) must have equal length"
             )
         discard_inputs.extend(episode_inputs)
         discard_outputs.extend(episode_outputs)
+        action_masks_list.extend(episode_masks)
         episode_ids_list.extend([next_episode_id] * len(episode_inputs))
         next_episode_id += 1
 
@@ -411,20 +550,24 @@ def make_train_data(
 
     if discard_inputs:
         discard_data = np.asarray(discard_inputs)
-        discard_labels = np.asarray(discard_outputs)
+        discard_labels = np.asarray(discard_outputs, dtype=np.int8)
+        action_masks = np.asarray(action_masks_list, dtype=np.int8)
         discard_episodes = np.asarray(episode_ids_list, dtype=np.int32)
     else:
         discard_data = np.empty((0, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
-        discard_labels = np.empty((0, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+        discard_labels = np.empty((0, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+        action_masks = np.empty((0, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
         discard_episodes = np.empty((0,), dtype=np.int32)
 
     data_target = _ensure_parent_dir(data_path)
     labels_target = _ensure_parent_dir(labels_path)
+    masks_target = _ensure_parent_dir(get_masks_path(data_path) if masks_path is None else masks_path)
     episodes_target = _ensure_parent_dir(
         get_episodes_path(data_path) if episodes_path is None else episodes_path
     )
     np.save(data_target, discard_data)
     np.save(labels_target, discard_labels)
+    np.save(masks_target, action_masks)
     np.save(episodes_target, discard_episodes)
 
     _print_episode_summary(summary)
@@ -449,16 +592,15 @@ def train(
     validation_rate: float = 0.1,
     fresh: bool = False,
     episodes_path: str | os.PathLike[str] | None = None,
+    masks_path: str | os.PathLike[str] | None = None,
 ):
     keras, dataset_cls = _require_ml()
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     callbacks = keras.callbacks
     optimizers = keras.optimizers
-    losses = keras.losses
-    metrics = keras.metrics
     discard_input_data = load_np_data(data_path, (0, *mahjong_v0.OBSERVATION_SHAPE))
-    discard_output_data = load_np_data(labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS))
+    discard_output_data = load_np_data(labels_path, (0, mahjong_v0.ACTION_SPACE_SIZE))
     if len(discard_input_data) == 0 or len(discard_output_data) == 0:
         raise ValueError(
             f"Training dataset is empty (data_path={data_path}, labels_path={labels_path})"
@@ -471,6 +613,33 @@ def train(
             f"data and labels must have the same length, got "
             f"{len(discard_input_data)} and {len(discard_output_data)}"
         )
+    if discard_output_data.ndim != 2 or discard_output_data.shape[1] not in SUPPORTED_MODEL_OUTPUT_DIMS:
+        raise ValueError(
+            f"labels must have shape (N, dim) with dim in {SUPPORTED_MODEL_OUTPUT_DIMS}, "
+            f"got {discard_output_data.shape}."
+        )
+    label_dim = int(discard_output_data.shape[1])
+
+    action_masks = load_action_masks(
+        data_path=data_path,
+        masks_path=masks_path,
+        expected_length=len(discard_output_data),
+        action_dim=label_dim,
+        warning_prefix="[train]",
+    )
+    if action_masks is None:
+        # Legacy 34-class dataset: derive legal discard bits from ADR-0002 plane 0.
+        derived_masks = (discard_input_data[:, mahjong_v0.OBS_OWN_HAND_SLICE.start, :] > 0).astype(
+            np.float32
+        )
+        empty_rows = ~np.any(derived_masks > 0, axis=1)
+        if np.any(empty_rows):
+            derived_masks[empty_rows] = 1.0
+        action_masks_f32 = derived_masks
+    else:
+        action_masks_f32 = np.asarray(action_masks, dtype=np.float32)
+
+    packed_targets = np.concatenate([discard_output_data, action_masks_f32], axis=1)
 
     episode_ids = load_episode_ids(
         data_path=data_path,
@@ -487,13 +656,13 @@ def train(
         episode_ids=episode_ids,
     )
     train_discard_dataset = dataset_cls.from_tensor_slices(
-        (discard_input_data[train_idx], discard_output_data[train_idx])
+        (discard_input_data[train_idx], packed_targets[train_idx])
     )
     validation_discard_dataset = dataset_cls.from_tensor_slices(
-        (discard_input_data[validation_idx], discard_output_data[validation_idx])
+        (discard_input_data[validation_idx], packed_targets[validation_idx])
     )
     test_discard_dataset = dataset_cls.from_tensor_slices(
-        (discard_input_data[test_idx], discard_output_data[test_idx])
+        (discard_input_data[test_idx], packed_targets[test_idx])
     )
 
     train_discard_dataset = train_discard_dataset.shuffle(buffer_size=1024, seed=seed).batch(batch_size)
@@ -512,19 +681,29 @@ def train(
         last_checkpoint_path.unlink(missing_ok=True)
         state_path.unlink(missing_ok=True)
         resumed_state: dict[str, Any] = {}
-        discard_model = create_discard_model()
+        discard_model = create_discard_model(output_dim=label_dim)
     else:
         resumed_state = load_training_state(state_path)
         load_source = last_checkpoint_path if last_checkpoint_path.exists() else model_target
-        discard_model = load_model(load_source)
+        if load_source.exists():
+            discard_model = load_model(load_source)
+            loaded_out_dim = _validate_model_output_shape(discard_model, load_source)
+            if loaded_out_dim is not None and loaded_out_dim != label_dim:
+                raise ValueError(
+                    f"Model at {load_source} has output_dim={loaded_out_dim}, which does not match "
+                    f"dataset label_dim={label_dim}. Pass --fresh to train a new {label_dim}-action model."
+                )
+        else:
+            discard_model = create_discard_model(output_dim=label_dim)
 
     should_compile = fresh or getattr(discard_model, "optimizer", None) is None
     if should_compile:
+        custom_objects = _get_masked_custom_objects(keras)
         optimizer = optimizers.Adam(learning_rate=lr)
         discard_model.compile(
             optimizer=optimizer,
-            loss=losses.CategoricalCrossentropy(),
-            metrics=[metrics.CategoricalAccuracy()],
+            loss=custom_objects["masked_softmax_crossentropy"],
+            metrics=[custom_objects["categorical_accuracy"]],
         )
     else:
         preserved_lr = _extract_learning_rate(discard_model)
@@ -725,11 +904,16 @@ def split_data(
 
 
 def get_train_data_info(discard_output_data):
-    ones_indices = np.argmax(discard_output_data, axis=1)
-    unique_indices, counts = np.unique(ones_indices, return_counts=True)
-
-    all_counts = np.zeros(mahjong_v0.NUM_TILE_ACTIONS, dtype=int)
-    all_counts[unique_indices] = counts
+    num_classes = (
+        int(discard_output_data.shape[1])
+        if discard_output_data.ndim == 2 and discard_output_data.shape[1] > 0
+        else mahjong_v0.ACTION_SPACE_SIZE
+    )
+    all_counts = np.zeros(num_classes, dtype=int)
+    if len(discard_output_data) > 0:
+        ones_indices = np.argmax(discard_output_data, axis=1)
+        unique_indices, counts = np.unique(ones_indices, return_counts=True)
+        all_counts[unique_indices] = counts
     print(all_counts)
     print(len(discard_output_data))
 
@@ -748,6 +932,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override path for discard_episodes.npy (default: sibling of --data-path).",
     )
+    gen_parser.add_argument(
+        "--masks-path",
+        type=Path,
+        default=None,
+        help="Override path for action_masks.npy (default: sibling of --data-path).",
+    )
     gen_parser.add_argument("--times", type=int, default=1)
     gen_parser.add_argument("--seed", type=int, default=None)
 
@@ -759,6 +949,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Override path for discard_episodes.npy (default: sibling of --data-path).",
+    )
+    train_parser.add_argument(
+        "--masks-path",
+        type=Path,
+        default=None,
+        help="Override path for action_masks.npy (default: sibling of --data-path).",
     )
     train_parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
     train_parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
@@ -804,6 +1000,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data_path=args.data_path,
             labels_path=args.labels_path,
             episodes_path=args.episodes_path,
+            masks_path=args.masks_path,
             times=args.times,
             seed=args.seed,
         )
@@ -813,6 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data_path=args.data_path,
             labels_path=args.labels_path,
             episodes_path=args.episodes_path,
+            masks_path=args.masks_path,
             lr=args.lr,
             epochs=args.epochs,
             batch_size=args.batch_size,
@@ -836,7 +1034,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_agent_in_times(policy, times=args.times, seed=args.seed)
         return 0
     if args.command == "info":
-        get_train_data_info(load_np_data(args.labels_path, (0, mahjong_v0.NUM_TILE_ACTIONS)))
+        get_train_data_info(load_np_data(args.labels_path, (0, mahjong_v0.ACTION_SPACE_SIZE)))
         return 0
     return 0
 

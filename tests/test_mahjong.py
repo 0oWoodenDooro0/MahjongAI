@@ -261,8 +261,10 @@ class TestMahjongEnv(TestCase):
             self.assertGreater(state["move_count"], 0)
             self.assertGreater(len(state["discard_input"]), 0)
             self.assertEqual(len(state["discard_input"]), len(state["discard_output"]))
+            self.assertEqual(len(state["discard_input"]), len(state["action_masks"]))
             self.assertEqual(state["discard_input"][0].shape, (26, 34))
-            self.assertEqual(state["discard_output"][0].shape, (34,))
+            self.assertEqual(state["discard_output"][0].shape, (39,))
+            self.assertEqual(state["action_masks"][0].shape, (39,))
 
     def test_observation_includes_own_declaration_and_relative_seat_order(self):
         env = mahjong_v0.raw_env()

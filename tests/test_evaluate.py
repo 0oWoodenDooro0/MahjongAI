@@ -157,6 +157,143 @@ class OfflineEvaluationTest(unittest.TestCase):
         self.assertAlmostEqual(metrics.masked_top1, 1.0)
         self.assertAlmostEqual(metrics.masked_top3, 1.0)
         self.assertAlmostEqual(metrics.legal_tile_mass, 0.70, places=5)
+        # Legacy 34-class breakdown has 2 discard samples and 0 call samples.
+        self.assertEqual(metrics.discard_samples, 2)
+        self.assertAlmostEqual(metrics.discard_masked_top1, 1.0)
+        self.assertAlmostEqual(metrics.discard_masked_top3, 1.0)
+        self.assertEqual(metrics.call_samples, 0)
+        self.assertIsNone(metrics.call_masked_top1)
+        self.assertIsNone(metrics.call_masked_top3)
+
+    def test_evaluate_offline_predictions_unified_39_action_logits_and_breakdown(self):
+        from agent.evaluate import evaluate_offline_predictions
+
+        n = 4
+        obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+        labels = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+        masks = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+        logits = np.full((n, mahjong_v0.ACTION_SPACE_SIZE), -10.0, dtype=np.float32)
+
+        # Sample 0 (discard, correct): legal {2, 5}, target 5, illegal 35 has huge logit.
+        labels[0, 5] = 1
+        masks[0, [2, 5]] = 1
+        logits[0, 35] = 50.0
+        logits[0, 5] = 2.0
+        logits[0, 2] = 0.0
+
+        # Sample 1 (discard, wrong): legal {1, 3}, target 1, pred picks 3.
+        labels[1, 1] = 1
+        masks[1, [1, 3]] = 1
+        logits[1, 3] = 2.0
+        logits[1, 1] = 0.0
+
+        # Sample 2 (call/pass, correct): legal {PASS=34, PONG=36}, target PONG.
+        labels[2, mahjong_v0.PONG_ACTION] = 1
+        masks[2, [mahjong_v0.PASS_ACTION, mahjong_v0.PONG_ACTION]] = 1
+        logits[2, mahjong_v0.PONG_ACTION] = 3.0
+        logits[2, mahjong_v0.PASS_ACTION] = 1.0
+
+        # Sample 3 (call/pass, correct): legal {PASS=34, CHOW=35}, target PASS.
+        labels[3, mahjong_v0.PASS_ACTION] = 1
+        masks[3, [mahjong_v0.PASS_ACTION, mahjong_v0.CHOW_ACTION]] = 1
+        logits[3, mahjong_v0.PASS_ACTION] = 2.5
+        logits[3, mahjong_v0.CHOW_ACTION] = -0.5
+
+        fake_model = mock.Mock()
+        fake_model.predict.return_value = logits
+
+        # Missing masks for 39-action must fail fast.
+        with self.assertRaises(ValueError):
+            evaluate_offline_predictions(fake_model, obs, labels, batch_size=2)
+
+        metrics = evaluate_offline_predictions(
+            fake_model, obs, labels, action_masks=masks, batch_size=2
+        )
+        self.assertEqual(metrics.samples, 4)
+        self.assertAlmostEqual(metrics.masked_top1, 0.75)
+        self.assertAlmostEqual(metrics.discard_samples, 2)
+        self.assertAlmostEqual(metrics.discard_masked_top1, 0.5)
+        self.assertEqual(metrics.call_samples, 2)
+        self.assertAlmostEqual(metrics.call_masked_top1, 1.0)
+        # Sample 0 has almost all raw softmax mass on illegal action 35 (~0.0 legal mass),
+        # while samples 1-3 have ~1.0 legal mass -> average ~0.75.
+        self.assertGreater(metrics.legal_tile_mass, 0.7)
+        self.assertLess(metrics.legal_tile_mass, 0.8)
+
+    def test_render_markdown_report_includes_discard_and_call_breakdown(self):
+        from agent.evaluate import OfflineMetrics, render_markdown_report
+
+        offline = OfflineMetrics(
+            samples=100,
+            raw_top1=0.5,
+            raw_top3=0.8,
+            masked_top1=0.72,
+            masked_top3=0.91,
+            legal_tile_mass=0.85,
+            discard_samples=80,
+            discard_masked_top1=0.6875,
+            discard_masked_top3=0.9,
+            call_samples=20,
+            call_masked_top1=0.85,
+            call_masked_top3=0.95,
+        )
+        md = render_markdown_report(
+            model_path=Path("m.keras"),
+            training_state={},
+            offline=offline,
+            matchups=[],
+            generated_at="2027-01-01T00:00:00Z",
+        )
+        self.assertIn("Discard Masked Top-1", md)
+        self.assertIn("Call/Pass Masked Top-1", md)
+        self.assertIn("68.75%", md)
+        self.assertIn("85.00%", md)
+
+    def test_main_evaluates_unified_39_action_dataset_with_masks(self):
+        from agent import evaluate
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "discard_model.keras").write_text("fake", encoding="utf-8")
+            n = 10
+            obs = np.zeros((n, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8)
+            labels = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+            masks = np.zeros((n, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8)
+            for i in range(n):
+                if i % 2 == 0:
+                    labels[i, 0] = 1
+                    masks[i, [0, 1]] = 1
+                else:
+                    labels[i, mahjong_v0.PASS_ACTION] = 1
+                    masks[i, [mahjong_v0.PASS_ACTION, mahjong_v0.PONG_ACTION]] = 1
+            np.save(root / "discard_data.npy", obs)
+            np.save(root / "discard_labels.npy", labels)
+            np.save(root / "action_masks.npy", masks)
+            np.save(root / "discard_episodes.npy", np.repeat(np.arange(5, dtype=np.int32), 2))
+
+            fake_model = mock.Mock()
+            fake_model.predict.side_effect = lambda x, **_kw: np.zeros(
+                (len(x), mahjong_v0.ACTION_SPACE_SIZE), dtype=np.float32
+            )
+            stub_agent = AlgorithmAgent()
+            stub_agent.discard_model = fake_model
+            fake_matchup = evaluate.MatchupSummary(
+                label="m", candidate="c", opponent="o", episodes=4, seed=5000, rotate_seats=True,
+                wins=0, self_draw_wins=0, discard_wins=0, deal_ins=0, draws=4,
+                win_rate=0.0, win_rate_ci_low=0.0, win_rate_ci_high=0.0,
+                deal_in_rate=0.0, draw_rate=1.0, mean_reward=0.0, avg_win_moves=0.0, avg_inference_ms=0.0,
+            )
+            with (
+                mock.patch("agent.evaluate.ModelAgent", return_value=stub_agent),
+                mock.patch("agent.evaluate.evaluate_matchup", return_value=fake_matchup),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = evaluate.main(["--output-dir", str(root), "--episodes", "4", "--split-seed", "42"])
+            self.assertEqual(rc, 0)
+            payload = json.loads((root / "eval" / "eval_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["offline"]["samples"], 2)
+            self.assertEqual(payload["offline"]["discard_samples"], 1)
+            self.assertEqual(payload["offline"]["call_samples"], 1)
 
     def test_select_test_split_matches_agent_split_data(self):
         from agent import agent as agent_module
@@ -331,6 +468,9 @@ class EvaluateCliAndReportTest(unittest.TestCase):
             custom_ep = root / "meta" / "episodes.npy"
             custom_ep.parent.mkdir(parents=True, exist_ok=True)
             np.save(custom_ep, episode_ids)
+            masks = np.zeros((n, mahjong_v0.NUM_TILE_ACTIONS), dtype=np.int8)
+            masks[:, 0] = 1
+            np.save(root / "action_masks.npy", masks)
             from agent.agent import split_indices
 
             _tr, _va, expected_test_idx = split_indices(

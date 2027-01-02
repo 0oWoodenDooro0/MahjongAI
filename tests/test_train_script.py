@@ -63,8 +63,13 @@ class TrainScriptCliSubprocessTest(unittest.TestCase):
             labels = np.load(labels_path)
             self.assertEqual(data.ndim, 3)
             self.assertEqual(data.shape[1:], mahjong_v0.OBSERVATION_SHAPE)
-            self.assertEqual(labels.shape, (len(data), mahjong_v0.NUM_TILE_ACTIONS))
+            self.assertEqual(labels.shape, (len(data), mahjong_v0.ACTION_SPACE_SIZE))
             self.assertGreater(len(data), 0)
+            masks_path = out_dir / "action_masks.npy"
+            self.assertTrue(masks_path.exists())
+            masks = np.load(masks_path)
+            self.assertEqual(masks.shape, (len(data), mahjong_v0.ACTION_SPACE_SIZE))
+            self.assertEqual(masks.dtype, np.int8)
             episodes_path = out_dir / "discard_episodes.npy"
             self.assertTrue(episodes_path.exists())
             episodes = np.load(episodes_path)
@@ -76,12 +81,21 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
     def setUp(self):
         self.train_script = train_pipeline
 
-    def _seed_dataset(self, out_dir: Path, *, with_episodes: bool = True) -> tuple[Path, Path]:
+    def _seed_dataset(
+        self,
+        out_dir: Path,
+        *,
+        with_episodes: bool = True,
+        with_masks: bool = True,
+        action_dim: int = mahjong_v0.ACTION_SPACE_SIZE,
+    ) -> tuple[Path, Path]:
         out_dir.mkdir(parents=True, exist_ok=True)
         data_path = out_dir / "discard_data.npy"
         labels_path = out_dir / "discard_labels.npy"
         np.save(data_path, np.zeros((10, *mahjong_v0.OBSERVATION_SHAPE), dtype=np.int8))
-        np.save(labels_path, np.eye(mahjong_v0.NUM_TILE_ACTIONS, dtype=np.int8)[:10])
+        np.save(labels_path, np.eye(action_dim, dtype=np.int8)[:10])
+        if with_masks:
+            np.save(out_dir / "action_masks.npy", np.ones((10, action_dim), dtype=np.int8))
         if with_episodes:
             np.save(out_dir / "discard_episodes.npy", np.repeat(np.arange(5, dtype=np.int32), 2))
         return data_path, labels_path
@@ -94,7 +108,7 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
             model_path = out_dir / "discard_model.keras"
             log_dir = out_dir / "logs"
 
-            def _fake_generate(policy, *, data_path, labels_path, episodes_path, times, seed):
+            def _fake_generate(policy, *, data_path, labels_path, episodes_path, masks_path, times, seed):
                 self._seed_dataset(Path(data_path).parent)
 
             eval_calls: list[tuple[str, int, int | None]] = []
@@ -139,12 +153,14 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
             self.assertEqual(mock_gen.call_args.kwargs["data_path"], data_path)
             self.assertEqual(mock_gen.call_args.kwargs["labels_path"], labels_path)
             self.assertIsNone(mock_gen.call_args.kwargs["episodes_path"])
+            self.assertIsNone(mock_gen.call_args.kwargs["masks_path"])
 
             mock_runtime.assert_called_once_with(mixed_precision=False)
             mock_train.assert_called_once_with(
                 data_path=data_path,
                 labels_path=labels_path,
                 episodes_path=None,
+                masks_path=None,
                 lr=0.0005,
                 epochs=12,
                 batch_size=64,
@@ -349,6 +365,52 @@ class TrainScriptOrchestrationTest(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(mock_train.call_args.kwargs["episodes_path"], custom_ep)
+
+    def test_custom_masks_path_and_legacy_34_class_validation(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir) / "exp_m"
+            custom_masks = Path(tmp_dir) / "meta" / "masks.npy"
+            self._seed_dataset(out_dir, with_masks=False)
+            # Missing masks for 39-action dataset must fail fast.
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(FileNotFoundError):
+                    self.train_script.main(
+                        ["--output-dir", str(out_dir), "--reuse-data", "--skip-train"]
+                    )
+            custom_masks.parent.mkdir(parents=True, exist_ok=True)
+            np.save(custom_masks, np.ones((10, mahjong_v0.ACTION_SPACE_SIZE), dtype=np.int8))
+            with (
+                mock.patch.object(self.train_script, "train", return_value=(0.1, 0.9)) as mock_train,
+                mock.patch.object(self.train_script, "_configure_runtime"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = self.train_script.main(
+                    [
+                        "--output-dir",
+                        str(out_dir),
+                        "--masks-path",
+                        str(custom_masks),
+                        "--reuse-data",
+                        "--eval-episodes",
+                        "0",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_train.call_args.kwargs["masks_path"], custom_masks)
+
+            # Legacy 34-class dataset without action_masks.npy warns and succeeds.
+            legacy_dir = Path(tmp_dir) / "legacy34"
+            self._seed_dataset(legacy_dir, with_masks=False, action_dim=mahjong_v0.NUM_TILE_ACTIONS)
+            stderr_buf = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = self.train_script.main(
+                    ["--output-dir", str(legacy_dir), "--reuse-data", "--skip-train"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("action masks", stderr_buf.getvalue().lower())
 
     def test_configure_runtime_enables_mixed_precision_only_with_gpu(self):
         fake_keras = mock.Mock()

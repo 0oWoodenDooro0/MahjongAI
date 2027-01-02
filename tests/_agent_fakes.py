@@ -80,9 +80,8 @@ class StubModel:
         else:
             idx = min(self.calls, len(self._outputs) - 1)
         self.calls += 1
-        return np.asarray(self._outputs[idx], dtype=np.float32).reshape(
-            (1, mahjong_v0.NUM_TILE_ACTIONS)
-        )
+        arr = np.asarray(self._outputs[idx], dtype=np.float32).reshape(-1)
+        return arr.reshape((1, arr.size))
 
 
 class CallableStubModel:
@@ -111,9 +110,8 @@ class CallableStubModel:
             idx = self.calls % len(self._outputs)
         else:
             idx = min(self.calls - 1, len(self._outputs) - 1)
-        return np.asarray(self._outputs[idx], dtype=np.float32).reshape(
-            (1, mahjong_v0.NUM_TILE_ACTIONS)
-        )
+        arr = np.asarray(self._outputs[idx], dtype=np.float32).reshape(-1)
+        return arr.reshape((1, arr.size))
 
 
 def make_model_agent(*outputs, cycle: bool = False) -> tuple[ModelAgent, StubModel]:
