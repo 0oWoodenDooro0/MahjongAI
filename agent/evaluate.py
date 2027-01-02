@@ -42,6 +42,7 @@ from env import mahjong_v0
 from mahjong import Action
 
 DEFAULT_EVAL_EPISODES = 200
+DEFAULT_EVAL_OPPONENTS = "random,algorithm,shanten"
 DEFAULT_EVAL_SEED = 5000
 DEFAULT_OFFLINE_BATCH_SIZE = 32
 _OPPONENT_LABELS = {"random", "algorithm", "shanten"}
@@ -589,10 +590,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--opponents",
         type=str,
-        default="random,algorithm",
+        default=DEFAULT_EVAL_OPPONENTS,
         help=(
             "Comma-separated head-to-head opponents for ModelAgent: "
-            "random, algorithm, shanten (default: random,algorithm)."
+            f"random, algorithm, shanten (default: {DEFAULT_EVAL_OPPONENTS})."
         ),
     )
     parser.add_argument(

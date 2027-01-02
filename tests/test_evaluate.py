@@ -511,15 +511,14 @@ class EvaluateCliAndReportTest(unittest.TestCase):
             self.assertIn("Masked Top-1", md_text)
             self.assertIn("ModelAgent vs 3 RandomAgent", md_text)
             self.assertIn("ModelAgent vs 3 AlgorithmAgent", md_text)
+            self.assertIn("ModelAgent vs 3 ShantenAgent", md_text)
             self.assertIn("AlgorithmAgent vs 3 RandomAgent", md_text)
-            # Default matchup list stays backwards-compatible (no ShantenAgent).
-            self.assertNotIn("ShantenAgent", md_text)
 
             payload = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(payload["training_state"]["completed_epoch"], 25)
             self.assertEqual(payload["offline"]["samples"], 2)
             self.assertAlmostEqual(payload["offline"]["masked_top1"], 1.0)
-            self.assertEqual(len(payload["matchups"]), 3)
+            self.assertEqual(len(payload["matchups"]), 4)
 
     def test_main_uses_episodes_file_for_offline_split_and_warns_when_legacy_missing(self):
         from agent import evaluate
@@ -616,7 +615,7 @@ class EvaluateCliAndReportTest(unittest.TestCase):
         self.assertEqual(evaluate.DEFAULT_EVAL_EPISODES % 4, 0)
         parser = evaluate._build_parser()
         self.assertEqual(parser.parse_args([]).episodes, 200)
-        self.assertEqual(parser.parse_args([]).opponents, "random,algorithm")
+        self.assertEqual(parser.parse_args([]).opponents, "random,algorithm,shanten")
         self.assertEqual(
             evaluate._parse_opponents("random, shanten ,algorithm"),
             ("random", "shanten", "algorithm"),
