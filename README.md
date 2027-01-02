@@ -65,6 +65,7 @@ docs/adr/                   # Architecture decision records
 scripts/check.sh            # Canonical lint + test entry point (used by CI)
 scripts/train.py            # End-to-end retraining CLI (local and Google Colab)
 scripts/train_colab.sh      # One-command Google Colab CLI (`colab`) GPU trainer
+scripts/evaluate.py         # Model evaluation & seat-rotated head-to-head report CLI
 ```
 
 ## Development setup
@@ -207,4 +208,14 @@ uv run --extra ml mahjong-train \
   --output-dir data/run1 \
   --reuse-data \
   --resume
+```
+
+#### Model Evaluation & Head-to-Head Report
+
+Generate an offline test-split accuracy summary (Raw & Masked Top-1/Top-3 + Legal-Tile Mass) and
+seat-rotated 4-player head-to-head benchmarks (`ModelAgent` vs `RandomAgent` and `AlgorithmAgent`),
+saved as `data/eval/eval_report.md` and `data/eval/eval_report.json`:
+
+```bash
+uv run --extra ml mahjong-eval --output-dir data --episodes 40 --seed 5000
 ```
