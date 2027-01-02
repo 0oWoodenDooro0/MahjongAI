@@ -1,5 +1,10 @@
 from abc import ABC, abstractmethod
+import os
+from pathlib import Path
+import shutil
+import tempfile
 from typing import Dict, Any, List, Sequence
+import zipfile
 
 import numpy as np
 from gymnasium.spaces import Discrete
@@ -127,10 +132,42 @@ class RandomAgent(Agent):
         return observation_space['action_mask']
 
 
+def _load_keras_model_with_fallback(path: str | os.PathLike[str], keras_module: Any):
+    """Load a ``.keras`` checkpoint, falling back to canonical architecture + ``model.weights.h5``.
+
+    Handles cross-version Keras 3 archives (e.g. saved on Colab Keras 3.15+ with newer
+    initializer/layer config keys and loaded locally on Keras 3.7–3.12).
+    """
+    path_str = str(path)
+    try:
+        return keras_module.saving.load_model(path_str)
+    except (TypeError, ValueError):
+        target = Path(path_str)
+        if not target.is_file() or not zipfile.is_zipfile(target):
+            raise
+        with zipfile.ZipFile(target, "r") as zf:
+            if "model.weights.h5" not in zf.namelist():
+                raise
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                weights_path = Path(tmp_dir) / "model.weights.h5"
+                with zf.open("model.weights.h5", "r") as src_fh, weights_path.open("wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+                from .agent import create_discard_model
+
+                model = create_discard_model()
+                model.load_weights(str(weights_path))
+                print(
+                    f"[agent] Loaded weights from {target} via architecture fallback "
+                    "(cross-version Keras checkpoint).",
+                    flush=True,
+                )
+                return model
+
+
 class ModelAgent(Agent):
     def __init__(self, discard_path: str):
         keras, _dataset = _require_ml()
-        self.discard_model = keras.saving.load_model(discard_path)
+        self.discard_model = _load_keras_model_with_fallback(discard_path, keras)
 
     def action(self, agent: str, observation_space: Dict[str, Any], **kwargs):
         mask = observation_space["action_mask"]

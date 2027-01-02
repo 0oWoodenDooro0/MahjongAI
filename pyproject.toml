@@ -23,6 +23,7 @@ ml = [
 [project.scripts]
 mahjong-train = "agent.train_pipeline:main"
 mahjong-train-colab = "agent.colab_train:main"
+mahjong-eval = "agent.evaluate:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["mahjong", "env", "agent"]

@@ -8,7 +8,14 @@ from typing import Any, Dict, Sequence, SupportsIndex
 
 import numpy as np
 
-from .algorithmAgent import Agent, AlgorithmAgent, ModelAgent, RandomAgent, _require_ml
+from .algorithmAgent import (
+    Agent,
+    AlgorithmAgent,
+    ModelAgent,
+    RandomAgent,
+    _load_keras_model_with_fallback,
+    _require_ml,
+)
 from env import mahjong_v0
 from mahjong import Action
 
@@ -31,7 +38,7 @@ def get_training_state_path(model_path: str | os.PathLike[str] = DEFAULT_MODEL_P
     return Path(model_path).with_name(TRAINING_STATE_FILENAME)
 
 
-def _load_training_state(state_path: Path) -> dict[str, Any]:
+def load_training_state(state_path: Path) -> dict[str, Any]:
     if not state_path.exists():
         return {}
     raw = json.loads(state_path.read_text(encoding="utf-8"))
@@ -202,7 +209,7 @@ def load_model(path: str | os.PathLike[str] = DEFAULT_MODEL_PATH):
     keras, _dataset = _require_ml()
     target = Path(path)
     if target.exists():
-        model = keras.saving.load_model(str(target))
+        model = _load_keras_model_with_fallback(target, keras)
         _validate_model_input_shape(model, target)
         return model
     return create_discard_model()
@@ -386,7 +393,7 @@ def train(
         resumed_state: dict[str, Any] = {}
         discard_model = create_discard_model()
     else:
-        resumed_state = _load_training_state(state_path)
+        resumed_state = load_training_state(state_path)
         load_source = last_checkpoint_path if last_checkpoint_path.exists() else model_target
         discard_model = load_model(load_source)
 
@@ -488,6 +495,39 @@ def train(
     return loss, accuracy
 
 
+def split_indices(
+    dataset_size: int,
+    *,
+    test_rate: float = 0.2,
+    validation_rate: float = 0.1,
+    seed: int | None = DEFAULT_SPLIT_SEED,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return deterministic disjoint ``(train_idx, validation_idx, test_idx)`` arrays."""
+    if (
+        not np.isfinite(test_rate)
+        or not np.isfinite(validation_rate)
+        or test_rate < 0
+        or validation_rate < 0
+        or test_rate + validation_rate > 1
+    ):
+        raise ValueError(
+            f"test_rate and validation_rate must be non-negative and sum to <= 1, "
+            f"got test_rate={test_rate}, validation_rate={validation_rate}"
+        )
+
+    rng = np.random.default_rng(seed)
+    permutation = rng.permutation(dataset_size)
+
+    test_size = int(dataset_size * test_rate)
+    validation_size = int(dataset_size * validation_rate)
+    train_size = dataset_size - test_size - validation_size
+
+    train_idx = permutation[:train_size]
+    validation_idx = permutation[train_size : train_size + validation_size]
+    test_idx = permutation[train_size + validation_size :]
+    return train_idx, validation_idx, test_idx
+
+
 def split_data(
     data: np.ndarray,
     labels: np.ndarray,
@@ -502,29 +542,13 @@ def split_data(
         raise ValueError(
             f"data and labels must have the same length, got {len(data_arr)} and {len(labels_arr)}"
         )
-    if (
-        not np.isfinite(test_rate)
-        or not np.isfinite(validation_rate)
-        or test_rate < 0
-        or validation_rate < 0
-        or test_rate + validation_rate > 1
-    ):
-        raise ValueError(
-            f"test_rate and validation_rate must be non-negative and sum to <= 1, "
-            f"got test_rate={test_rate}, validation_rate={validation_rate}"
-        )
 
-    dataset_size = len(labels_arr)
-    rng = np.random.default_rng(seed)
-    permutation = rng.permutation(dataset_size)
-
-    test_size = int(dataset_size * test_rate)
-    validation_size = int(dataset_size * validation_rate)
-    train_size = dataset_size - test_size - validation_size
-
-    train_idx = permutation[:train_size]
-    validation_idx = permutation[train_size : train_size + validation_size]
-    test_idx = permutation[train_size + validation_size :]
+    train_idx, validation_idx, test_idx = split_indices(
+        len(labels_arr),
+        test_rate=test_rate,
+        validation_rate=validation_rate,
+        seed=seed,
+    )
 
     train_dataset = Dataset.from_tensor_slices((data_arr[train_idx], labels_arr[train_idx]))
     validation_dataset = Dataset.from_tensor_slices((data_arr[validation_idx], labels_arr[validation_idx]))

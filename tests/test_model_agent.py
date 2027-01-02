@@ -31,6 +31,44 @@ class TestModelAgentInit(unittest.TestCase):
         fake_keras.saving.load_model.assert_called_once_with("checkpoints/discard.keras")
         self.assertIs(policy.discard_model, sentinel_model)
 
+    def test_init_falls_back_to_weights_archive_on_cross_version_deserialization_error(self):
+        import contextlib
+        import io
+        import tempfile
+        import zipfile
+        from pathlib import Path
+
+        fake_keras = mock.Mock()
+        fake_keras.saving.load_model.side_effect = TypeError(
+            "GlorotUniform.__init__() got an unexpected keyword argument 'input_axes'"
+        )
+        loaded_weights_bytes: list[bytes] = []
+        fallback_model = mock.Mock()
+        fallback_model.load_weights.side_effect = lambda p: loaded_weights_bytes.append(Path(p).read_bytes())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ckpt = Path(tmp_dir) / "discard_model.keras"
+            with zipfile.ZipFile(ckpt, "w") as zf:
+                zf.writestr("metadata.json", '{"keras_version": "3.15.1"}')
+                zf.writestr("model.weights.h5", b"fake-hdf5-weights")
+
+            with (
+                mock.patch("agent.algorithmAgent._require_ml", return_value=(fake_keras, object())),
+                mock.patch("agent.agent.create_discard_model", return_value=fallback_model),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                policy = ModelAgent(str(ckpt))
+
+            self.assertIs(policy.discard_model, fallback_model)
+            self.assertEqual(loaded_weights_bytes, [b"fake-hdf5-weights"])
+
+            # Non-zip or missing weights file must still propagate the original deserialization error.
+            bad_ckpt = Path(tmp_dir) / "corrupt.keras"
+            bad_ckpt.write_text("not-a-zip", encoding="utf-8")
+            with mock.patch("agent.algorithmAgent._require_ml", return_value=(fake_keras, object())):
+                with self.assertRaises(TypeError):
+                    ModelAgent(str(bad_ckpt))
+
 
 class TestModelAgentAction(unittest.TestCase):
     def test_selects_highest_legal_tile_using_action_mask_not_observation_plane(self):
