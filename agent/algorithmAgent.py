@@ -168,17 +168,51 @@ class ModelAgent(Agent):
     def __init__(self, discard_path: str):
         keras, _dataset = _require_ml()
         self.discard_model = _load_keras_model_with_fallback(discard_path, keras)
+        self._inference_fn = None
+
+    def _build_inference_fn(self):
+        """Pick the fastest inference callable the discard model supports.
+
+        Prefers a compiled ``@tf.function`` direct call (``model(x,
+        training=False)``) when TensorFlow is available, then a plain ``model(x)``
+        call, and finally falls back to ``model.predict`` for test doubles and
+        legacy mocks that only expose ``.predict`` (issue #88).
+        """
+        model = self.discard_model
+        probe = np.zeros((1, *OBSERVATION_SHAPE), dtype=np.int8)
+        if callable(model):
+            try:
+                import tensorflow as tf
+
+                @tf.function
+                def _forward(x):
+                    return model(x, training=False)
+
+                _forward(probe)
+                return _forward
+            except Exception:
+                return lambda x: model(x)
+        predict = getattr(model, "predict", None)
+        if callable(predict):
+            return lambda x: predict(x, verbose=0)
+        raise TypeError(
+            f"Discard model {type(model).__name__} supports neither __call__ nor predict."
+        )
+
+    def _get_inference_fn(self):
+        # Agents wired via ModelAgent.__new__ in tests may skip __init__.
+        fn = getattr(self, "_inference_fn", None)
+        if fn is None:
+            fn = self._build_inference_fn()
+            self._inference_fn = fn
+        return fn
 
     def action(self, agent: str, observation_space: Dict[str, Any], **kwargs):
         mask = observation_space["action_mask"]
         tile_mask = np.asarray(mask[:NUM_TILE_ACTIONS], dtype=bool)
         if np.any(tile_mask):
-            predict = np.asarray(
-                self.discard_model.predict(
-                    observation_space["observation"].reshape((1, *OBSERVATION_SHAPE)),
-                    verbose=0,
-                )
-            ).reshape(NUM_TILE_ACTIONS)
+            x = observation_space["observation"].reshape((1, *OBSERVATION_SHAPE))
+            predict = np.asarray(self._get_inference_fn()(x)).reshape(NUM_TILE_ACTIONS)
             valid_legal = tile_mask & np.isfinite(predict)
             if not np.any(valid_legal) or not np.any(predict[valid_legal]):
                 fallback = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
