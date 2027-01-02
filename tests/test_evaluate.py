@@ -13,6 +13,7 @@ from unittest import mock
 import numpy as np
 
 from agent import AlgorithmAgent, RandomAgent
+from agent.evaluate import MatchResult
 from env import mahjong_v0
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -119,6 +120,107 @@ class EvaluateMatchupTest(unittest.TestCase):
         self.assertAlmostEqual(summary.avg_inference_ms, 2.5)
         self.assertLess(summary.win_rate_ci_low, summary.win_rate)
         self.assertGreater(summary.win_rate_ci_high, summary.win_rate)
+
+
+class ParityDiagnosticsTest(unittest.TestCase):
+    """Parity-delta & deal-in-share diagnostics for head-to-head matchups."""
+
+    @staticmethod
+    def _fake_play(seat_agents, *, seed=None):
+        """Deterministic 8-phase cycle: phases 0/2 candidate self-draw win,
+        1 candidate deal-in win, 3/6 opponent self-draw win, 4 opponent win
+        via deal-in on candidate, 5/7 draw.  -> wins=3, deal_ins=1, draws=2.
+        """
+        phase = seed % 8
+        cand = seed % 4
+        ms = (0.1, 0.1, 0.1, 0.1)
+
+        def _rewards(winner_seat):
+            return tuple(1.0 if i == winner_seat else -1.0 for i in range(4))
+
+        if phase in (0, 2):
+            return MatchResult(cand, None, True, 30 + phase, _rewards(cand), ms)
+        if phase == 1:
+            return MatchResult(cand, (cand + 2) % 4, False, 31, _rewards(cand), ms)
+        if phase in (3, 6):
+            opp = (cand + 1) % 4
+            return MatchResult(opp, None, True, 33, _rewards(opp), ms)
+        if phase == 4:
+            opp = (cand + 1) % 4
+            return MatchResult(opp, cand, False, 34, _rewards(opp), ms)
+        return MatchResult(None, None, False, 35, (0.0, 0.0, 0.0, 0.0), ms)
+
+    def test_parity_formulas_and_deltas_are_exact(self):
+        from agent.evaluate import evaluate_matchup
+
+        with (
+            mock.patch("agent.evaluate.play_match", side_effect=self._fake_play),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            summary = evaluate_matchup(
+                candidate_name="AlgorithmAgent",
+                candidate_agent=AlgorithmAgent(),
+                opponent_name="RandomAgent",
+                opponent_agent=RandomAgent(),
+                episodes=8,
+                seed=0,
+                rotate_seats=True,
+            )
+
+        self.assertEqual(summary.wins, 3)
+        self.assertEqual(summary.deal_ins, 1)
+        self.assertEqual(summary.draws, 2)
+        # opponent_wins = episodes - wins - draws
+        self.assertEqual(summary.opponent_wins, 8 - 3 - 2)
+
+        self.assertAlmostEqual(summary.win_rate, 3 / 8, places=10)
+        self.assertAlmostEqual(summary.draw_rate, 2 / 8, places=10)
+        self.assertAlmostEqual(summary.parity_win_rate, (1.0 - 2 / 8) / 4.0, places=10)
+        self.assertAlmostEqual(
+            summary.win_rate_delta_vs_parity,
+            3 / 8 - (1.0 - 2 / 8) / 4.0,
+            places=10,
+        )
+        # reward_sum = 3*(+1) + 3*(-1) + 2*0 = 0
+        self.assertAlmostEqual(summary.mean_reward, 0.0, places=10)
+        self.assertAlmostEqual(summary.parity_mean_reward, -0.5 * (1.0 - 2 / 8), places=10)
+        self.assertAlmostEqual(
+            summary.mean_reward_delta_vs_parity,
+            0.0 - (-0.5 * (1.0 - 2 / 8)),
+            places=10,
+        )
+        self.assertAlmostEqual(summary.deal_in_share_of_opp_wins, 1 / 3, places=10)
+
+    def test_deal_in_share_is_zero_when_no_opponent_wins(self):
+        from agent.evaluate import evaluate_matchup
+
+        def _all_candidate_wins(seat_agents, *, seed=None):
+            cand = seed % 4
+            rewards = tuple(1.0 if i == cand else -1.0 for i in range(4))
+            return MatchResult(cand, None, True, 40, rewards, (0.1, 0.1, 0.1, 0.1))
+
+        with (
+            mock.patch("agent.evaluate.play_match", side_effect=_all_candidate_wins),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            summary = evaluate_matchup(
+                candidate_name="AlgorithmAgent",
+                candidate_agent=AlgorithmAgent(),
+                opponent_name="RandomAgent",
+                opponent_agent=RandomAgent(),
+                episodes=4,
+                seed=0,
+                rotate_seats=True,
+            )
+
+        self.assertEqual(summary.wins, 4)
+        self.assertEqual(summary.opponent_wins, 0)
+        self.assertEqual(summary.deal_in_share_of_opp_wins, 0.0)
+        # draw_rate = 0 -> parity baseline is a uniform 25% win / -0.5 reward.
+        self.assertAlmostEqual(summary.parity_win_rate, 0.25, places=10)
+        self.assertAlmostEqual(summary.parity_mean_reward, -0.5, places=10)
+        self.assertAlmostEqual(summary.win_rate_delta_vs_parity, 0.75, places=10)
+        self.assertAlmostEqual(summary.mean_reward_delta_vs_parity, 1.5, places=10)
 
 
 class OfflineEvaluationTest(unittest.TestCase):
@@ -408,6 +510,8 @@ class EvaluateCliAndReportTest(unittest.TestCase):
             self.assertIn("ModelAgent vs 3 RandomAgent", md_text)
             self.assertIn("ModelAgent vs 3 AlgorithmAgent", md_text)
             self.assertIn("AlgorithmAgent vs 3 RandomAgent", md_text)
+            # Default matchup list stays backwards-compatible (no ShantenAgent).
+            self.assertNotIn("ShantenAgent", md_text)
 
             payload = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(payload["training_state"]["completed_epoch"], 25)
@@ -444,6 +548,9 @@ class EvaluateCliAndReportTest(unittest.TestCase):
                 wins=0, self_draw_wins=0, discard_wins=0, deal_ins=0, draws=4,
                 win_rate=0.0, win_rate_ci_low=0.0, win_rate_ci_high=0.0,
                 deal_in_rate=0.0, draw_rate=1.0, mean_reward=0.0, avg_win_moves=0.0, avg_inference_ms=0.0,
+                opponent_wins=0, parity_win_rate=0.0, win_rate_delta_vs_parity=0.0,
+                parity_mean_reward=0.0, mean_reward_delta_vs_parity=0.0,
+                deal_in_share_of_opp_wins=0.0,
             )
             fake_model_legacy = mock.Mock()
             fake_model_legacy.predict.side_effect = lambda x, **_kw: np.tile(
@@ -499,6 +606,70 @@ class EvaluateCliAndReportTest(unittest.TestCase):
                         "--output-dir", str(root), "--episodes", "4",
                         "--episodes-path", str(root / "missing.npy"),
                     ])
+
+    def test_default_episodes_is_200_and_opponents_flag_validates(self):
+        from agent import evaluate
+
+        self.assertEqual(evaluate.DEFAULT_EVAL_EPISODES, 200)
+        self.assertEqual(evaluate.DEFAULT_EVAL_EPISODES % 4, 0)
+        parser = evaluate._build_parser()
+        self.assertEqual(parser.parse_args([]).episodes, 200)
+        self.assertEqual(parser.parse_args([]).opponents, "random,algorithm")
+        self.assertEqual(
+            evaluate._parse_opponents("random, shanten ,algorithm"),
+            ("random", "shanten", "algorithm"),
+        )
+        with self.assertRaises(ValueError):
+            evaluate._parse_opponents("bogus")
+        with self.assertRaises(ValueError):
+            evaluate._parse_opponents("")
+        with self.assertRaises(ValueError):
+            evaluate.main(["--output-dir", "/nonexistent-eval-dir", "--opponents", "bogus"])
+
+    def test_main_with_shanten_opponent_renders_parity_sections(self):
+        from agent import evaluate
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "discard_model.keras").write_text("fake-model", encoding="utf-8")
+            stub_model_agent = AlgorithmAgent()
+
+            with (
+                mock.patch("agent.evaluate.ModelAgent", return_value=stub_model_agent),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = evaluate.main(
+                    [
+                        "--output-dir",
+                        str(root),
+                        "--episodes",
+                        "4",
+                        "--opponents",
+                        "random,shanten",
+                        "--skip-offline",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+
+            md_text = (root / "eval" / "eval_report.md").read_text(encoding="utf-8")
+            self.assertIn("ModelAgent vs 3 RandomAgent", md_text)
+            self.assertIn("ModelAgent vs 3 ShantenAgent", md_text)
+            self.assertIn("Parity", md_text)
+            self.assertIn("Deal-In Share", md_text)
+
+            payload = json.loads((root / "eval" / "eval_report.json").read_text(encoding="utf-8"))
+            opponents = {m["opponent"] for m in payload["matchups"]}
+            self.assertEqual(opponents, {"RandomAgent", "ShantenAgent"})
+            for matchup in payload["matchups"]:
+                for key in (
+                    "opponent_wins",
+                    "parity_win_rate",
+                    "win_rate_delta_vs_parity",
+                    "parity_mean_reward",
+                    "mean_reward_delta_vs_parity",
+                    "deal_in_share_of_opp_wins",
+                ):
+                    self.assertIn(key, matchup)
 
     def test_script_and_entry_point_help_work_without_ml(self):
         script_file = REPO_ROOT / "scripts" / "evaluate.py"
