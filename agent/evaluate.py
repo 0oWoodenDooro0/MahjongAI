@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -309,8 +310,8 @@ def evaluate_offline_predictions(
     raw_top1 = float(np.mean(raw_order[:, 0] == true_actions))
     raw_top3 = float(np.mean(np.any(raw_order[:, :3] == true_actions[:, None], axis=1)))
 
-    # Plane 0 of the (26, 34) observation is the concealed hand presence indicator (ADR-0002).
-    legal_mask = np.asarray(test_x[:, 0, :]) > 0
+    # First plane of the own concealed hand slice is the presence indicator (ADR-0002).
+    legal_mask = np.asarray(test_x[:, mahjong_v0.OBS_OWN_HAND_SLICE.start, :]) > 0
     masked_scores = np.where(legal_mask & np.isfinite(preds), preds, -np.inf)
     masked_order = np.argsort(-masked_scores, axis=1)
     masked_top1 = float(np.mean(masked_order[:, 0] == true_actions))
@@ -507,8 +508,11 @@ def _configure_gpu_memory_growth() -> None:
     for gpu in tf.config.list_physical_devices("GPU"):
         try:
             tf.config.experimental.set_memory_growth(gpu, True)
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            print(
+                f"[eval] Warning: could not enable GPU memory growth for {gpu}: {exc}",
+                file=sys.stderr,
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
